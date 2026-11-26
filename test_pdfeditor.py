@@ -7615,6 +7615,49 @@ class TestUndoEraser(unittest.TestCase):
 
 # ── page insert / delete keep notes, strokes and anchors aligned ─────────────
 
+class TestNewDocumentSize(unittest.TestCase):
+    """☰ New asks for a page size (the same NEW_PAGE_SIZES table as
+    Ctrl+click on +); whatever it picks is the new document's page, in a new
+    tab, and the document already open keeps its own."""
+
+    def test_new_document_takes_the_chosen_size(self):
+        from sidemark import NEW_PAGE_SIZES
+        errors = []
+        app = Adw.Application(application_id="test.sidemark.newsize")
+
+        def on_activate(a):
+            try:
+                with tempfile.TemporaryDirectory() as d:
+                    pdf = os.path.join(d, "deck.pdf")
+                    make_pdf(pdf, n_pages=2)
+                    win = PDFEditorWindow(a)      # NOT presented (rule 2)
+                    win._do_open_file(pdf)
+                    first = win._active_session
+                    own = (first.canvas.page_width, first.canvas.page_height)
+                    for key, _label, size in NEW_PAGE_SIZES:
+                        if size is None:
+                            continue
+                        with self.subTest(key):
+                            win._on_new_pdf(None, size=size)
+                            self.assertIsNot(win._active_session, first)
+                            self.assertTrue(win._is_untitled)
+                            self.assertAlmostEqual(win.canvas.page_width,
+                                                   size[0], places=1)
+                            self.assertAlmostEqual(win.canvas.page_height,
+                                                   size[1], places=1)
+                    self.assertEqual((first.canvas.page_width,
+                                      first.canvas.page_height), own)
+            except Exception as e:
+                errors.append(e)
+            finally:
+                GLib.timeout_add(50, lambda: a.quit() or False)
+
+        app.connect("activate", on_activate)
+        app.run([])
+        if errors:
+            raise errors[0]
+
+
 class TestPageInsertDelete(unittest.TestCase):
     """Inserting/deleting a page must re-key everything that is keyed by page
     index: strokes, anchors (canvas) and notes (model). A desync here attaches
@@ -7649,6 +7692,25 @@ class TestPageInsertDelete(unittest.TestCase):
         self.assertGreater(items, 10, "the added page came out unruled")
         self.assertAlmostEqual(page.rect.width, pw, places=1)
         self.assertAlmostEqual(page.rect.height, ph, places=1)
+
+    def test_added_page_takes_a_chosen_size(self):
+        """Ctrl+click on + offers NEW_PAGE_SIZES; each named size lands as the
+        new page's own, whatever size the current page is, and the page
+        after it keeps its own."""
+        from sidemark import NEW_PAGE_SIZES
+        canvas = self._canvas_with_pdf()
+        for key, _label, size in NEW_PAGE_SIZES:
+            if size is None:
+                continue
+            with self.subTest(key):
+                canvas.go_to_page(0)
+                after = canvas.document[1].rect
+                canvas.add_blank_page(size=size)
+                page = canvas.document[1]
+                self.assertAlmostEqual(page.rect.width, size[0], places=1)
+                self.assertAlmostEqual(page.rect.height, size[1], places=1)
+                self.assertEqual(canvas.current_page_idx, 1)
+                self.assertEqual(canvas.document[2].rect, after)
 
     def test_added_page_is_blank_when_ruling_is_plain(self):
         canvas = self._canvas_with_pdf()
@@ -22049,68 +22111,75 @@ class TestTextFirstMode(unittest.TestCase):
 
             self._run_in_window(body)
 
-    def test_empty_launch_reopens_the_last_document(self):
-        """An empty launch comes back to what you were last reading; the
-        scratchpad is what it falls back to when there is nothing else."""
+    def test_a_closed_window_comes_back_with_ctrl_shift_t(self):
+        """Closing a window records its tabs; in a fresh window (a restart's
+        blank A4 page) Ctrl+Shift+T brings back the LAST window closed, in
+        place of that untouched blank, and the next new window's Ctrl+Shift+T
+        the one before it."""
         with tempfile.TemporaryDirectory() as d, \
-                mock.patch.object(sidemark, "RECENT_PATH",
-                                  os.path.join(d, "recent.json")):
+                mock.patch.dict(os.environ, {"XDG_STATE_HOME": d}):
             def body(win):
-                old_home = os.environ.get("HOME", "")
-                os.environ["HOME"] = d
-                try:
-                    md = os.path.join(d, "lecture.md")
-                    with open(md, "w") as f:
-                        f.write("notes\n")
-                    # nothing but the seeded scratchpad → the scratchpad
-                    sidemark._seed_scratchpad_recent()
-                    win._open_last_document()
-                    self._settle(200)
-                    self.assertEqual(win._active_session._notes_path,
-                                     sidemark._scratchpad_path())
-                    # …and once a real document has been closed, that one
-                    sidemark._add_recent(md)
-                    win._open_last_document()
-                    self._settle(200)
-                    self.assertEqual(win._active_session._notes_path, md)
-                finally:
-                    os.environ["HOME"] = old_home
-
-            self._run_in_window(body)
-
-    def test_a_second_launch_skips_what_is_already_on_screen(self):
-        """Opening a second Sidemark with no file is a request for ANOTHER
-        document: the newest recent is by then the one already in front of you,
-        so the walk skips it and takes the next."""
-        with tempfile.TemporaryDirectory() as d, \
-                mock.patch.object(sidemark, "RECENT_PATH",
-                                  os.path.join(d, "recent.json")):
-            def body(win):
-                a, b = (os.path.join(d, n) for n in ("a.md", "b.md"))
-                for p in (a, b):
+                app = win.get_application()
+                a, b, c = (os.path.join(d, n) for n in ("a.md", "b.md", "c.md"))
+                for p in (a, b, c):
                     with open(p, "w") as f:
                         f.write("x\n")
-                sidemark._add_recent(a)
-                sidemark._add_recent(b)          # b is the newest
-                win._do_open_file(b)             # …and it is what this window holds
+                # two windows closed in turn: [a] first, then [b, c]
+                older = PDFEditorWindow(app)
+                older._do_open_file(a)
                 self._settle(100)
-                self.assertEqual(
-                    win._documents_open_elsewhere(), {b})
-                # a fresh window in the same app must land on `a`, not on `b`
-                second = PDFEditorWindow(win.get_application())
-                second.present()
+                older._destroy_all()
+                newer = PDFEditorWindow(app)
+                newer._do_open_file(b)
+                newer.open_file_in_tab(c)
+                self._settle(100)
+                newer._destroy_all()
+                self.assertEqual(len(sidemark._load_closed_windows()), 2)
+
+                win._on_new_pdf(None)          # what a bare launch opens
+                self._settle(100)
+                self.assertTrue(win._is_untitled)
+                win._reopen_closed_tab()
+                self._settle(200)
+                self.assertEqual([s._notes_path for s in win._sessions],
+                                 [b, c], "the blank page should be replaced, "
+                                 "and the newest closed window restored")
+
+                second = PDFEditorWindow(app)
                 try:
-                    second._open_last_document()
+                    second._reopen_closed_tab()
                     self._settle(200)
-                    self.assertEqual(second._active_session._notes_path, a)
+                    self.assertEqual([s._notes_path for s in second._sessions],
+                                     [a])
+                    # nothing left to give: the stack is empty, not re-filled
+                    self.assertEqual(sidemark._load_closed_windows(), [])
                 finally:
                     second.destroy()
 
             self._run_in_window(body)
 
+    def test_a_restored_window_skips_files_already_open(self):
+        """Two views of one file lose writing at the next save, so a tab
+        whose file is open elsewhere is dropped from the restore — and a
+        closed window with nothing else left is skipped for the one before."""
+        with tempfile.TemporaryDirectory() as d, \
+                mock.patch.dict(os.environ, {"XDG_STATE_HOME": d}):
+            a, b = (os.path.join(d, n) for n in ("a.md", "b.md"))
+            for p in (a, b):
+                with open(p, "w") as f:
+                    f.write("x\n")
+            sidemark._push_closed_window({"tabs": [{"path": a}]})
+            sidemark._push_closed_window({"tabs": [{"path": b}], "active": 0})
+            got = sidemark._pop_closed_window({os.path.abspath(b)})
+            self.assertEqual([t["path"] for t in got["tabs"]], [a])
+            self.assertEqual(sidemark._load_closed_windows(), [])
+            # a window of untitled blanks has nothing to bring back
+            sidemark._push_closed_window({"tabs": []})
+            self.assertIsNone(sidemark._pop_closed_window())
+
     def test_closing_a_tab_refreshes_its_place_in_recents(self):
         """"Recent" has to mean last USED: open A then B, work in A, close it,
-        and A is what the next launch reopens."""
+        and A heads ☰ Open recent."""
         with tempfile.TemporaryDirectory() as d, \
                 mock.patch.object(sidemark, "RECENT_PATH",
                                   os.path.join(d, "recent.json")):

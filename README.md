@@ -55,7 +55,7 @@ Sidemark was built for taking lecture notes. It works with two plain files and n
 - **Back to where you were** — `Alt+Left` / `Alt+Right` (or `Escape`) step back and forward through your pans, zooms, page flips and jumps, like a browser. In Settings the side buttons can do this instead of turning pages; holding `Ctrl` gives you the other one
 - **Follow links** — `Alt+click` a footnote, citation, or cross-reference to jump to its target (scrolling to the exact spot, even on the same page); `Alt+Left` jumps back to where you were reading. External URLs open in your browser. Links light up while `Alt` is held, or whenever the text-cursor tool is in hand; rest on one to preview what it points at — the bibliography entry, figure or table — without leaving your place, and the small ↩ beside a cited entry or figure lists every place that cites it. With *Look up cited papers* on in Settings, a citation or a link to an article also shows the paper's title, authors and abstract. Reading a PDF from your **Zotero** library, a cited paper you also have there is shown from it, with its PDF one click away — and one you don't have can be added to Zotero, with its arXiv PDF, from its card
 - **Outline & thumbnails** — `Ctrl+T` toggles a sidebar between table of contents and page thumbnails; drag thumbnails to reorder pages, drop documents onto the sidebar to import them as chapters at that spot, drag a chapter in the outline to move all of its pages at once, or drag pages **out to a file manager** to export them as a standalone PDF (annotations and notes included), like macOS Preview
-- **Add / delete pages** — insert blank pages with the same dimensions as the current page
+- **Add / delete pages** — insert blank pages with the same dimensions as the current page, or `Ctrl+click` + to pick A4, a 16:9 slide or US Letter instead
 - **Presenter view** (`F5`) — mirrors the current page fullscreen on a second screen, your ink updating **live** while you draw, and can be driven from either side (clicker-friendly). Your own window switches to a presenter layout — current slide, a **peek at the next one**, a presentation timer and large prev/next buttons — none of it visible to the audience
 
 ### Files & integration
@@ -265,13 +265,13 @@ the plain `[[…]]` text, so links round-trip through Obsidian.
 |-----|--------|
 | `Ctrl+O` | Open file (in a new tab) |
 | `Ctrl+Shift+O` | Open recent |
-| `Ctrl+N` | New blank PDF (in a new tab) |
+| `Ctrl+N` | New blank A4 PDF (in a new tab); ☰ **New…** asks for A4, a 16:9 slide or US Letter |
 | `Ctrl+Alt+N` | New text page — endless Markdown paper you can draw on |
 | Drawing on a text page | The pen, highlighter, eraser, lasso, pan and zoom tools all work on the paper exactly as they do on a PDF, and every mouse button is rebindable the same way — switching modes needs no relearning |
 | `Ctrl+Scroll` / pinch | On a text page: zoom the sheet — paper, text and ink together (`Ctrl+0` resets; `Shift+click` with a drawing tool fits the width) |
 | `Ctrl+S` | Save (prompts for name if untitled) |
 | `Ctrl+W` | Close the current tab (prompts to save unsaved changes; closes the window with the last tab) |
-| `Ctrl+Shift+T` | Reopen the most recently closed tab |
+| `Ctrl+Shift+T` | Reopen the most recently closed tab — once there are none, the last window you closed, even after a restart |
 
 PDF-level shortcuts — `PageUp` / `PageDown` (page flip), the mouse back/forward side buttons, `Ctrl+\` (toggle notes), `Ctrl+W` (close tab), `Ctrl+Shift+T` (reopen closed tab) — work no matter which side has focus, so flipping pages while typing notes works as expected.
 
@@ -291,7 +291,7 @@ While there are unsaved changes, Sidemark snapshots the document and notes (text
 
 ## Recent files
 
-Opened and saved files are tracked in `~/.local/share/sidemark/recent.json` (last used first, 15 entries) and accessible three ways. Launching Sidemark without a file reopens the top of that list — the document you were last reading — and the scratchpad always keeps its place at the bottom of it:
+Opened and saved files are tracked in `~/.local/share/sidemark/recent.json` (last used first, 15 entries) and accessible three ways. Launching Sidemark without a file starts on a blank A4 page (`Ctrl+Shift+T` brings back the tabs you last closed), and the scratchpad always keeps its place at the bottom of the list:
 
 - **In-app** — the clock-arrow button next to *Open* lists them.
 - **XDG recent files** — opens are registered in `recently-used.xbel`, so GTK/GNOME file dialogs and KDE (including krunner's recent-documents results) pick them up automatically.

@@ -92,12 +92,17 @@ fi
 # machine that broke them, and the app comes up with a table nobody chose.
 CFG="$RT/config"
 mkdir -p "$CFG"
+# …and a throwaway STATE home for the same reason: closing a test window
+# records it for Ctrl+Shift+T (closed-windows.json), and the user's real
+# stack must not fill up with a run's fixtures.
+STATE="$RT/state"
+mkdir -p "$STATE"
 
 # SIDEMARK_TEST_HARNESS is what conftest.py checks before letting the suite
 # run at all: without it, a bare `pytest` would drive the REAL desktop session
 # — popping windows over your work and rewriting the settings of the app you
 # actually use. Only this script may set it.
 exec env XDG_RUNTIME_DIR="$RT" WAYLAND_DISPLAY="$SOCK" GDK_BACKEND=wayland \
-  XDG_CONFIG_HOME="$CFG" \
+  XDG_CONFIG_HOME="$CFG" XDG_STATE_HOME="$STATE" \
   SIDEMARK_TEST=1 SIDEMARK_TEST_HARNESS=1 \
   /usr/bin/python3 -m pytest "${TIER[@]}" "${@:-test_pdfeditor.py}" -q

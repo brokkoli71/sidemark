@@ -47,12 +47,11 @@ def _scratchpad_path():
 def _seed_scratchpad_recent():
     """Make sure the scratchpad exists and is IN the recents list.
 
-    It is the one document with no other way in — an empty launch reopens what
-    you were last reading now (`_open_last_document`), not the scratchpad — so
-    the recents list is the door, and the door has to be there before you first
-    look for it. Seeded at the TAIL, never the front: a list it had just jumped
-    to the top of would make every launch reopen the scratchpad, which is the
-    behaviour this replaces. `_add_recent` then pins it against the cap."""
+    It is the one document with no other way in — an empty launch opens a
+    blank A4 page, not the scratchpad — so the recents list is the door, and
+    the door has to be there before you first look for it. Seeded at the TAIL,
+    never the front, so it does not crowd out what you were actually reading.
+    `_add_recent` then pins it against the cap."""
     path = _scratchpad_path()
     try:
         os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -66,6 +65,77 @@ def _seed_scratchpad_recent():
         _write_recent(items)
     except OSError:
         logger.error("scratchpad seeding failed:\n" + traceback.format_exc())
+
+
+# Windows you closed, newest last, so a fresh launch's Ctrl+Shift+T can bring
+# one back (like a browser's "restore previous session"). Each entry is a
+# `session_state()`. A STACK, not one slot: the first Ctrl+Shift+T after a
+# restart pops the last window closed, and the next new window's pops the one
+# before it. Only a close the user made pushes — Ctrl+R hands its tabs to the
+# new process directly and destroys without passing through here.
+CLOSED_WINDOWS_KEEP = 10
+
+
+def _closed_windows_path():
+    """STATE, not config or cache. Resolved at call time so the test harness's
+    throwaway XDG_STATE_HOME applies."""
+    return os.path.join(os.environ.get("XDG_STATE_HOME",
+                                       os.path.expanduser("~/.local/state")),
+                        "sidemark", "closed-windows.json")
+
+
+def _load_closed_windows():
+    try:
+        with open(_closed_windows_path(), encoding="utf-8") as f:
+            stack = json.load(f)
+    except (OSError, ValueError):
+        return []
+    return [w for w in stack if isinstance(w, dict) and w.get("tabs")] \
+        if isinstance(stack, list) else []
+
+
+def _write_closed_windows(stack):
+    path = _closed_windows_path()
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(stack[-CLOSED_WINDOWS_KEEP:], f)
+        os.replace(tmp, path)
+    except OSError:
+        logger.warning("could not record the closed window", exc_info=True)
+
+
+def _push_closed_window(state):
+    """Remember a window the user just closed. A window with no tab that names
+    a file (only untitled blanks) has nothing to bring back and is skipped."""
+    if not state or not state.get("tabs"):
+        return
+    stack = _load_closed_windows()
+    stack.append(state)
+    _write_closed_windows(stack)
+
+
+def _pop_closed_window(open_now=()):
+    """Take the newest closed window off the stack, minus any tab whose file is
+    already open (two views of one file lose writing at the next save) or gone.
+    A window with nothing left is dropped and the next one tried. None when the
+    stack has nothing to give."""
+    stack = _load_closed_windows()
+    found = None
+    while stack:
+        state = stack.pop()
+        tabs = [t for t in state.get("tabs", [])
+                if isinstance(t, dict) and t.get("path")
+                and os.path.isfile(t["path"])
+                and os.path.abspath(t["path"]) not in open_now]
+        if tabs:
+            found = dict(state, tabs=tabs,
+                         active=min(int(state.get("active") or 0),
+                                    len(tabs) - 1))
+            break
+    _write_closed_windows(stack)
+    return found
 
 
 def _write_recent(items):
@@ -2063,6 +2133,17 @@ def draw_page_background(ctx, width, height, kind, spacing=PAGE_BG_SPACING):
                 x += spacing
         ctx.stroke()
     ctx.restore()
+
+
+# The sizes Ctrl+click on "add page" offers, in PDF points (portrait unless
+# the format is landscape by nature). `None` means "the current page's size",
+# which is what a plain click on + always does.
+NEW_PAGE_SIZES = (
+    ("same",   "Same as this page",          None),
+    ("a4",     "A4",                         (595.0, 842.0)),
+    ("slide",  "Presentation slide (16:9)",  (960.0, 540.0)),
+    ("letter", "US Letter",                  (612.0, 792.0)),
+)
 
 
 def blank_pdf_file(width=595.0, height=842.0, kind=None):
@@ -14709,15 +14790,16 @@ class PDFCanvas(Gtk.DrawingArea):
         # out of the live document so the canvas doesn't paint it twice
         self._detach_image_layer()
 
-    def add_blank_page(self, background=None):
-        """Insert a blank page with the same dimensions as the current page, after it.
+    def add_blank_page(self, background=None, size=None):
+        """Insert a blank page after the current one: the current page's size,
+        or `size` = (width, height) in points when one is given.
 
         It carries the same ruling as a page made by New (the saved setting), so
         a document you started on squared paper stays squared as it grows. The
         ruling is page CONTENT, so it has to be drawn by cairo and merged in —
         `insert_page` alone can only make an empty one."""
         idx = self.current_page_idx + 1
-        pw, ph = self.page_width, self.page_height
+        pw, ph = size if size else (self.page_width, self.page_height)
         src = blank_pdf_file(pw, ph, background)
         try:
             with fitz.open(src) as blank:
@@ -26074,7 +26156,8 @@ class PDFEditorWindow(Adw.ApplicationWindow):
         self._recent_menu_item = _menu_item(
             "Open recent", lambda: self._show_menu_page("recent"),
             "Reopen a recently used file (Ctrl+Shift+O)")
-        _menu_item("New", lambda: (menu_pop.popdown(), self._on_new_pdf(None)),
+        _menu_item("New…", lambda: (menu_pop.popdown(),
+                                    self._choose_new_document_size()),
                    "Start a new blank document (Ctrl+N)")
         _menu_item("New text page",
                    lambda: (menu_pop.popdown(), self._on_new_text_page()),
@@ -26226,8 +26309,30 @@ class PDFEditorWindow(Adw.ApplicationWindow):
         # ── add / delete page (linked group next to nav) ───────────────────────
         self._add_page_btn = Gtk.Button()
         self._add_page_btn.set_icon_name("list-add-symbolic")
-        self._add_page_btn.set_tooltip_text("Add blank page after this one (Ctrl+Shift+N)")
-        self._add_page_btn.connect("clicked", lambda _: self._add_blank_page())
+        self._add_page_btn.set_tooltip_text(
+            "Add blank page after this one (Ctrl+Shift+N)\n"
+            "Ctrl+click to choose its size")
+        # A Gtk.Button's "clicked" carries no modifier state, so a capture-phase
+        # click gesture notes whether Ctrl was down at the press; "clicked"
+        # follows the release and reads it. Not claiming the sequence leaves
+        # the button's own press/release behaviour untouched.
+        self._add_page_ctrl = False
+        add_click = Gtk.GestureClick()
+        add_click.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+
+        def _on_add_press(g, *_):
+            self._add_page_ctrl = bool(
+                g.get_current_event_state() & Gdk.ModifierType.CONTROL_MASK)
+        add_click.connect("pressed", _on_add_press)
+        self._add_page_btn.add_controller(add_click)
+
+        def _on_add_clicked(_b):
+            ctrl, self._add_page_ctrl = self._add_page_ctrl, False
+            if ctrl:
+                self._choose_new_page_size()
+            else:
+                self._add_blank_page()
+        self._add_page_btn.connect("clicked", _on_add_clicked)
 
         self._del_page_btn = Gtk.Button()
         self._del_page_btn.set_icon_name("list-remove-symbolic")
@@ -28429,11 +28534,26 @@ class PDFEditorWindow(Adw.ApplicationWindow):
         return (s._path is None and s._notes_path is None
                 and not s._dirty and not s.notes_model.has_content())
 
+    def _session_is_reusable(self, s):
+        """Pristine, OR the untouched blank page a launch starts on: opening a
+        file over either loses nothing, and leaving it behind as a tab is
+        litter. Narrower callers (New itself) keep `_session_is_pristine`, so
+        Ctrl+N on a blank page still gives you a second tab."""
+        if self._session_is_pristine(s):
+            return True
+        return (getattr(s, "_is_untitled", False) and not s._dirty
+                and not getattr(s, "_throwaway", False)
+                and not s.notes_model.has_content()
+                and s.canvas is not None
+                and not any(s.canvas.all_strokes.values())
+                and not any(s.canvas.all_images.values()))
+
     def open_file_in_tab(self, path):
-        """Open from *within* the window: reuse a pristine scratchpad tab if the
-        active one is empty, else add a new tab, then load the file into it.
-        (Opens that originate outside the window get their own window instead.)"""
-        if not self._session_is_pristine(self._active_session):
+        """Open from *within* the window: reuse a pristine or untouched blank
+        tab if that is what is in front, else add a new tab, then load the file
+        into it. (Opens that originate outside the window get their own window
+        instead.)"""
+        if not self._session_is_reusable(self._active_session):
             self._new_tab()
         self.open_file(path)
 
@@ -28447,8 +28567,8 @@ class PDFEditorWindow(Adw.ApplicationWindow):
     def _touch_recent(self, s):
         """Closing a document is the last thing you did with it — refresh its
         recents entry so "recent" means last USED, not last opened. That is
-        what an empty launch reopens (`_open_last_document`), and without this
-        it would hand you back whichever file you happened to open first."""
+        what ☰ Open recent lists first, and without this it would put whichever
+        file you happened to open first at the top."""
         if s is None:
             return
         path = getattr(s, "_path", None) or getattr(s, "_notes_path", None)
@@ -28466,11 +28586,18 @@ class PDFEditorWindow(Adw.ApplicationWindow):
             del self._closed_tabs[:-20]   # keep the stack bounded
 
     def _reopen_closed_tab(self):
+        """Ctrl+Shift+T: the last tab closed in this window; once there are
+        none, the last WINDOW closed (in this run or an earlier one) comes back
+        into this one, tabs, pages and view — see _pop_closed_window."""
         while self._closed_tabs:
             path = self._closed_tabs.pop()
             if os.path.exists(path):
                 self.open_file_in_tab(path)
                 return
+        state = _pop_closed_window(self._documents_open_elsewhere())
+        if state is not None:
+            PDFEditorApp._restore_tabs_into(self, state)
+            return
         self._toast("No recently closed tabs")
 
     def _on_tab_close(self, tab_view, page):
@@ -28581,7 +28708,51 @@ class PDFEditorWindow(Adw.ApplicationWindow):
                                  if self._notes_box.get_visible() else width)
         return GLib.SOURCE_REMOVE
 
-    def _add_blank_page(self):
+    def _ask_page_size(self, heading, body, on_pick, default):
+        """The page-size dialog shared by Ctrl+click on + and ☰ New: one
+        response per NEW_PAGE_SIZES row, calling on_pick((w, h) or None).
+        "Same as this page" is offered only when there IS a PDF page."""
+        has_page = bool(self.canvas.document) and not self._text_mode
+        dlg = Adw.AlertDialog.new(heading, body)
+        sizes = {}
+        for key, label, size in NEW_PAGE_SIZES:
+            if size is None and not has_page:
+                continue
+            sizes[key] = size
+            dlg.add_response(key, label)
+        dlg.add_response("cancel", "Cancel")
+        if default not in sizes:
+            default = next(iter(sizes))
+        dlg.set_response_appearance(default, Adw.ResponseAppearance.SUGGESTED)
+        dlg.set_default_response(default)
+        dlg.set_close_response("cancel")
+
+        def on_response(_d, r):
+            if r in sizes:
+                on_pick(sizes[r])
+        dlg.connect("response", on_response)
+        dlg.present(self)
+
+    def _choose_new_page_size(self):
+        """Ctrl+click on +: ask what size the new page should be, then add it
+        after the current page."""
+        if not self.canvas.document:
+            return
+        self._ask_page_size("Add a page", "What size should the new page be?",
+                            lambda size: self._add_blank_page(size=size),
+                            default="same")
+
+    def _choose_new_document_size(self):
+        """☰ New…: ask what size the blank document's page should be. Ctrl+N,
+        a bare launch and `--new` do not ask — they are A4 straight away."""
+        page = ((self.canvas.page_width, self.canvas.page_height)
+                if self.canvas.document and not self._text_mode else None)
+        self._ask_page_size(
+            "New document", "What size should its page be?",
+            lambda size: self._on_new_pdf(None, size=size or page),
+            default="a4")
+
+    def _add_blank_page(self, size=None):
         if not self.canvas.document:
             return
         self._commit_note()
@@ -28590,7 +28761,7 @@ class PDFEditorWindow(Adw.ApplicationWindow):
         idx = self.canvas.current_page_idx + 1
         self.notes_model.shift_for_insert(idx)
         self._repage_timelines(lambda k: k + 1 if k >= idx else k)
-        self.canvas.add_blank_page()
+        self.canvas.add_blank_page(size=size)
         self._populate_toc()
         self._mark_dirty()
 
@@ -28930,9 +29101,16 @@ class PDFEditorWindow(Adw.ApplicationWindow):
         dlg.present(self)
 
     def _destroy_all(self):
+        # A window you close can come back with Ctrl+Shift+T, even after a
+        # restart. Recorded first, while every widget it reads still exists;
+        # a failure here must never stand between you and closing.
+        try:
+            _push_closed_window(self.session_state())
+        except Exception:                                  # noqa: BLE001
+            logger.exception("could not record the closed window")
         # Closing the window closes every document in it. Refresh them oldest
         # first with the ACTIVE tab last, so the document you were actually
-        # looking at is the one the next empty launch reopens.
+        # looking at heads the recents list.
         active = self._active_session
         for s in self._sessions:
             if s is not active:
@@ -33881,12 +34059,12 @@ class PDFEditorWindow(Adw.ApplicationWindow):
         self._ask_restore(self._active_session)       # row 219: the chat too
         self._maybe_offer_text_recovery(md_path)
 
-    def _on_new_pdf(self, _btn):
+    def _on_new_pdf(self, _btn, size=None):
         # New, like Open, originates from within the window: a fresh tab rather
         # than discarding the current document (reuse a pristine scratchpad tab).
         if not self._session_is_pristine(self._active_session):
             self._new_tab()
-        self._create_blank()
+        self._create_blank(size=size)
 
     def _new_blank_document(self, kind, tmp=False):
         """The ONE way a launch flag makes a blank document — the same menu
@@ -33906,18 +34084,21 @@ class PDFEditorWindow(Adw.ApplicationWindow):
             self._set_file_title("Untitled (temporary)")
         return True
 
-    def _blank_pdf_file(self, background=None):
-        """A one-page A4 PDF in a temp file — the blank page every entry point
-        starts from (the menu, `--new`, row 130's edge pull). It is untitled
-        until a save names it, so making one litters nothing.
+    def _blank_pdf_file(self, background=None, size=None):
+        """A one-page PDF in a temp file — A4 unless `size` = (w, h) points —
+        the blank page every entry point starts from (the menu, `--new`, row
+        130's edge pull). It is untitled until a save names it, so making one
+        litters nothing.
 
         The ruling is baked into the page here and never again, so a page's
         background is decided once, when it is made (see draw_page_background)."""
-        return blank_pdf_file(595, 842, background)
+        w, h = size or (595, 842)
+        return blank_pdf_file(w, h, background)
 
-    def _create_blank(self, background=None):
-        """Open a blank A4 page — user will be prompted for a name on first save."""
-        tmp = self._blank_pdf_file(background)
+    def _create_blank(self, background=None, size=None):
+        """Open a blank page (A4 unless `size`) — user will be prompted for a
+        name on first save."""
+        tmp = self._blank_pdf_file(background, size)
         self._do_open_file(tmp)
         self._path = tmp           # track temp file so canvas.save() works
         self._is_untitled = True
@@ -33947,43 +34128,13 @@ class PDFEditorWindow(Adw.ApplicationWindow):
         self._set_file_title("Untitled note")
         self._clear_dirty()
 
-    def _open_last_document(self):
-        """What an empty launch opens: the document you last had open.
-
-        "Recent" here means last USED, not last opened — every close refreshes
-        the entry (`_touch_recent`), so coming back lands you where you left
-        off rather than on whatever you happened to open first that day. The
-        scratchpad sits at the tail of the list until you actually use it, so
-        it is what a first run (or a list of files that have all been deleted)
-        falls back to."""
-        scratch = _scratchpad_path()
-        open_now = self._documents_open_elsewhere()
-        for it in _load_recent():
-            path = it.get("path", "")
-            if path == scratch:
-                break          # nothing in the list is newer than the scratchpad
-            if path in open_now:
-                continue       # already on screen — see _documents_open_elsewhere
-            self.open_file(path)
-            return False
-        if scratch in open_now:
-            # …and the scratchpad is a FILE like any other: two windows editing
-            # it means one of them loses its writing at the next save. A fresh
-            # blank sheet is the nearest thing to what was asked for.
-            self._on_new_text_page()
-        else:
-            self._open_scratchpad()
-        return False
-
     def _documents_open_elsewhere(self):
         """Every document already on screen, in any window of this app.
 
-        A second bare launch is a request for ANOTHER document to work on — the
-        one you were last reading is by then the one in front of you, and
-        handing back a second view of it is the one outcome that helps nobody.
-        So the walk down the recents list skips whatever is already open. This
-        is also why it reads every window rather than this one: a new window is
-        empty, so its own tabs can never be the answer."""
+        Bringing a closed window back (Ctrl+Shift+T) skips these: two views of
+        one file means one of them loses its writing at the next save. It reads
+        every window rather than this one because the file may be open in
+        another."""
         out = set()
         app = self.get_application()
         for win in (app.get_windows() if app is not None else ()):
@@ -35949,7 +36100,7 @@ class PDFEditorWindow(Adw.ApplicationWindow):
                 if state & Gdk.ModifierType.ALT_MASK:
                     self._on_new_text_page()
                 else:
-                    self._on_new_pdf(None)
+                    self._on_new_pdf(None)   # always plain A4; ☰ New… asks
                 return True
             if keyval == Gdk.KEY_c:
                 # a WORD selection copies as text; a lasso selection wins Ctrl+C
@@ -38003,14 +38154,23 @@ class PDFEditorApp(Adw.Application):
         if state.get("maximized"):
             win.maximize()
         win.present()
+        self._restore_tabs_into(win, state)
+
+    @staticmethod
+    def _restore_tabs_into(win, state):
+        """Open a `session_state()`'s tabs in `win`, each at its page and view,
+        then its view state. Shared by Ctrl+R's restore and Ctrl+Shift+T
+        bringing back a closed window."""
         tabs = [t for t in state.get("tabs", [])
                 if isinstance(t, dict) and t.get("path")
                 and os.path.isfile(t["path"])]
+        opened = []
         for tab in tabs:
-            # the first open reuses the pristine scratchpad tab, the rest add
-            # one each — the same path a user's own File▸Open takes
+            # the first open reuses a pristine or untouched blank tab, the rest
+            # add one each — the same path a user's own File▸Open takes
             win.open_file_in_tab(tab["path"])
             s = win._active_session
+            opened.append(s)
             page = int(tab.get("page") or 0)
             # the app moving, not you: canvas.go_to_page, no history step
             if page > 0 and s.doc_mode != "text":
@@ -38022,16 +38182,17 @@ class PDFEditorApp(Adw.Application):
                 except (TypeError, ValueError):
                     st = None
                 if st is not None and len(st) == 3:
-                    self._restore_sheet_view(win, tab["path"], st)
+                    PDFEditorApp._restore_sheet_view(win, tab["path"], st)
             elif view and s.canvas is not None:
                 s.canvas.restore_view_anchor(view)
-        if not tabs:
+        if not opened:
             return
-        active = max(0, min(int(state.get("active") or 0), len(win._sessions) - 1))
-        win._tab_view.set_selected_page(win._sessions[active]._tab_page)
+        active = max(0, min(int(state.get("active") or 0), len(opened) - 1))
+        win._tab_view.set_selected_page(opened[active]._tab_page)
         win.apply_view_state(state)
 
-    def _restore_sheet_view(self, win, path, st, tries=60):
+    @staticmethod
+    def _restore_sheet_view(win, path, st, tries=60):
         """Put a text tab's sheet back at (zoom, h, v) once it exists and has
         laid its text out — a scroll set before that is clamped to the empty
         sheet's height. The TAB is found by its file WHEN this runs, not held
@@ -38108,7 +38269,7 @@ class PDFEditorApp(Adw.Application):
 
     def open_new_window(self, path=None, page=0, blank=None, tmp=False):
         logger.info("Opening new window: %s",
-                    path or (f"(blank {blank})" if blank else "(last document)"))
+                    path or (f"(blank {blank})" if blank else "(blank A4)"))
         # the scratchpad has to be in the recents list before anyone goes
         # looking for it there — it is the only way in now (row 160)
         _seed_scratchpad_recent()
@@ -38125,9 +38286,11 @@ class PDFEditorApp(Adw.Application):
             GLib.idle_add(lambda: win._new_blank_document(blank, tmp=tmp)
                           and False)
         else:
+            # An empty launch starts clean on a blank A4 page (row 223). What
+            # you had open last time is one Ctrl+Shift+T away.
             if path:
                 logger.warning("File not found: %s", path)
-            GLib.idle_add(win._open_last_document)
+            GLib.idle_add(lambda: win._on_new_pdf(None) and False)
         return win
 
 

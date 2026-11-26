@@ -255,8 +255,10 @@
   `blank_pdf_file()` is THE blank page — New, `--new`, row 130's edge pull and
   `add_blank_page` all come from it, so a document does not go plain at page 2.
   Note `insert_page` cannot do this at all (it makes an *empty* page and the
-  ruling is content), which is why an added page is built by cairo at the
-  current page's size and merged with `insert_pdf`. *ceiling: fixed at creation
+  ruling is content), which is why an added page is built by cairo — at the
+  current page's size, or a `NEW_PAGE_SIZES` entry from Ctrl+click on + — and
+  merged with `insert_pdf`. ☰ New / Ctrl+N ask from the same table
+  (`_ask_page_size`); `--new` does not ask and stays A4. *ceiling: fixed at creation
   — re-ruling later needs the row 118 optional-content machinery to know which
   pages are ours, and you can just make the page again.* PDF-only so far (the
   text sheet was offered and declined).
@@ -458,15 +460,22 @@
   restore, and the write must NOT re-order the list or "recent" comes to mean
   "whatever tab I scrolled in last".
 
-- **An empty launch reopens the LAST DOCUMENT, and the scratchpad is the
-  recents list's last resort (row 161).** `_open_last_document` walks
-  `recent.json` and stops at the scratchpad entry — nothing below it is newer.
-  Which makes the list the ONLY way into the scratchpad, so
+- **An empty launch opens a blank A4 page; Ctrl+Shift+T brings back what you
+  had (row 224).** `_destroy_all` pushes the window's `session_state()` onto
+  `closed-windows.json` (XDG_STATE_HOME, `CLOSED_WINDOWS_KEEP` deep);
+  `_reopen_closed_tab` reopens this window's closed tabs first, then pops the
+  newest closed WINDOW into this one (`PDFEditorApp._restore_tabs_into`, the
+  same code as Ctrl+R's restore). A popped entry leaves the stack, so the next
+  new window's Ctrl+Shift+T gets the one before; files already open anywhere
+  are dropped from it (`_documents_open_elsewhere`). Ctrl+R calls `destroy()`,
+  not `_destroy_all`, so a reload never pushes. The launch's blank is
+  **reusable** (`_session_is_reusable`): a file opened or restored over it
+  takes its tab instead of leaving it as litter.
+- **The scratchpad's only way in is the recents list**, so
   `_seed_scratchpad_recent` (called from `open_new_window`) creates the file
-  and seeds it at the **TAIL**, never the front — at the front it would be "the
-  last document" and every launch would reopen it, which is the behaviour this
-  replaces — and `_add_recent` **pins** it against `RECENT_MAX`, dropping the
-  oldest ordinary file instead. `_scratchpad_path()` is the one name for it.
+  and seeds it at the **TAIL**, and `_add_recent` **pins** it against
+  `RECENT_MAX`, dropping the oldest ordinary file instead.
+  `_scratchpad_path()` is the one name for it.
   **"Recent" means last USED, not last opened**: every close refreshes the
   entry (`_touch_recent`, from `_remember_closed` for a tab and from
   `_destroy_all` for a window — oldest first, ACTIVE tab last), or opening A
