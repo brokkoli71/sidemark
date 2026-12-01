@@ -3708,6 +3708,72 @@ class TestOpenFromClipboard(unittest.TestCase):
             TestSideButtons._run(self, body)
 
 
+class TestCommandPalette(unittest.TestCase):
+    """Ctrl+Space (row 228): matching, ranking, paths, and the window's
+    sources."""
+
+    def test_fuzzy_matches_words_in_any_order_and_initials(self):
+        self.assertIsNotNone(sidemark.fuzzy_match("red pen", "Pen · red"))
+        self.assertIsNotNone(sidemark.fuzzy_match("ctp",
+                                                  "Copy link to this page"))
+        self.assertIsNone(sidemark.fuzzy_match("xyz", "Export"))
+        exact = sidemark.fuzzy_match("export", "Export")[0]
+        inside = sidemark.fuzzy_match("export", "Export with notes and more")[0]
+        self.assertGreater(exact, inside)
+
+    def test_what_you_pick_rises_but_never_over_a_better_match(self):
+        P = sidemark.PaletteItem
+        a = P("action", "Export as PDF", "a", run=lambda: None)
+        b = P("action", "Export with notes", "b", run=lambda: None)
+        first = sidemark.palette_rank("exp", [a, b])[0][0]
+        other = b if first is a else a
+        usage = {other.key: [5, time.time()]}
+        self.assertIs(sidemark.palette_rank("exp", [a, b], usage)[0][0], other)
+        c = P("action", "Expand", "c", run=lambda: None)
+        usage = {"a": [50, time.time()]}
+        self.assertIs(sidemark.palette_rank("expand", [a, c], usage)[0][0], c)
+
+    def test_arguments_and_paths(self):
+        arg = sidemark.palette_argument
+        self.assertEqual(arg("12"), ("page", 12))
+        self.assertEqual(arg("p. 3"), ("page", 3))
+        self.assertEqual(arg("zoom 150"), ("zoom", 150))
+        self.assertEqual(arg("150%"), ("zoom", 150))
+        self.assertIsNone(arg("export"))
+        self.assertTrue(sidemark.palette_is_path("~/x"))
+        self.assertFalse(sidemark.palette_is_path("pen"))
+        with tempfile.TemporaryDirectory() as d:
+            os.mkdir(os.path.join(d, "lectures"))
+            for n in ("notes.md", "paper.pdf", "data.csv", ".hidden.pdf"):
+                open(os.path.join(d, n), "w").close()
+            names = [os.path.basename(p) for p, _ in
+                     sidemark.path_completions(d + "/")]
+            self.assertEqual(sorted(names), ["lectures", "notes.md", "paper.pdf"])
+            got = sidemark.path_completions(os.path.join(d, "lec"))
+            self.assertEqual(got, [(os.path.join(d, "lectures"), True)])
+
+    def test_headings_skip_code(self):
+        text = "# One\ntext\n```\n# not\n```\n## Two ##\n"
+        self.assertEqual(sidemark.markdown_headings(text),
+                         [(1, "One", 0), (2, "Two", 5)])
+
+    def test_the_window_offers_its_actions_settings_tools_and_pages(self):
+        def body(win):
+            win._palette_toggle()
+            p = win._palette
+            self.assertTrue(p.get_visible())
+            titles = lambda q: [it.title for it, _ in win._palette_items(q)]
+            self.assertIn("Export with notes", titles("export"))
+            self.assertIn("Continuous scroll", titles("continuous"))
+            self.assertIn("Highlighter", titles("highlighter"))
+            self.assertTrue(titles("2")[0].startswith("Go to page"))
+            self.assertTrue(titles("anything")[-1].startswith("Search"))
+            win._palette_toggle()
+            self.assertFalse(p.get_visible())
+
+        TestSideButtons._run(self, body)
+
+
 class TestSideButtonSwap(unittest.TestCase):
     """Settings → "Swap for page turning" flips which of 8/9 turns back a
     page, in the one helper every side-button path asks (the window, the

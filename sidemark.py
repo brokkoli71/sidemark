@@ -3280,6 +3280,215 @@ def paths_in_text(text):
     return paths
 
 
+# ── the command palette's matching (row 228) ─────────────────────────────────
+# Plain functions on strings, so the ranking is testable without a window.
+
+def _fuzzy_token(tok, text):
+    """(score, positions) for one lowercase query token in lowercase `text`,
+    or None. A substring is a strong hit (more at the start of a word); else
+    the letters in order, preferring the starts of words — `ctp` finds
+    "Copy link To this Page"."""
+    i = text.find(tok)
+    if i >= 0:
+        start = i == 0 or not text[i - 1].isalnum()
+        return 100 + 10 * len(tok) + (40 if i == 0 else 20 if start else 0), \
+            list(range(i, i + len(tok)))
+    for prefer_starts in (True, False):
+        pos, j, score, prev = [], 0, 0, -2
+        for ch in tok:
+            k = text.find(ch, j)
+            if k < 0:
+                break
+            if prefer_starts:
+                ws = next((m for m in range(k, len(text)) if text[m] == ch
+                           and (m == 0 or not text[m - 1].isalnum())), None)
+                if ws is not None and k != prev + 1:
+                    k = ws
+            start = k == 0 or not text[k - 1].isalnum()
+            score += 12 if k == prev + 1 else 9 if start else 1
+            pos.append(k)
+            prev, j = k, k + 1
+        else:
+            return score, pos
+    return None
+
+
+def fuzzy_match(query, text):
+    """(score, sorted matched positions) of `query` in `text`, or None when
+    some word of the query is not in it. Every whitespace-separated word must
+    match, anywhere and in any order ("red pen" finds "Pen colour: red").
+    Shorter texts win ties, so the exact item beats one merely containing it."""
+    words = query.lower().split()
+    if not words:
+        return 0.0, []
+    low = text.lower()
+    total, pos = 0.0, set()
+    for w in words:
+        hit = _fuzzy_token(w, low)
+        if hit is None:
+            return None
+        total += hit[0]
+        pos.update(hit[1])
+    return total - 0.2 * len(text), sorted(pos)
+
+
+class PaletteItem(NamedTuple):
+    """One row of the command palette. `key` is stable across runs (what
+    the palette learns your choices by); `run` does it; `alt` is the second
+    choice Alt+Enter runs (a file in THIS tab rather than a new one), or None.
+    `search` is matched besides the title (a tooltip, a path, a keyword)."""
+    kind: str
+    title: str
+    key: str
+    run: typing.Callable
+    hint: str = ""
+    icon: str = ""
+    search: str = ""
+    alt: typing.Optional[typing.Callable] = None
+    weight: float = 0.0
+
+
+# how much a kind of item is worth before its match: what you asked for by
+# its NAME (a tab, a file, an action) beats a page's text that happens to
+# contain the word; the catch-all search is always last
+PALETTE_KIND_WEIGHT = {"tab": 30, "path": 40, "file": 20, "action": 25,
+                       "setting": 15, "tool": 25, "page": 50, "zoom": 50,
+                       "chapter": 10, "bookmark": 12, "heading": 10,
+                       "reference": 0, "search": -1000}
+PALETTE_ROWS = 8
+
+
+def palette_rank(query, items, usage=None, now=None, limit=PALETTE_ROWS):
+    """The `limit` best items for `query`, best first, each as (item,
+    positions in its title). `usage` maps item keys to [times chosen, last
+    time] — what you pick often and lately rises (row 228), but never above
+    a clearly better match: the boost is a few points, a match is tens."""
+    usage = usage or {}
+    now = time.time() if now is None else now
+    scored = []
+    for n, it in enumerate(items):
+        hit = fuzzy_match(query, it.title)
+        title_pos = hit[1] if hit else []
+        if hit is None and it.search:
+            extra = fuzzy_match(query, it.search)
+            hit = (extra[0] - 30, []) if extra else None
+        if hit is None:
+            continue
+        used = usage.get(it.key)
+        boost = 0.0
+        if used:
+            count, last = used[0], used[1]
+            days = max(0.0, (now - last) / 86400.0)
+            boost = 12.0 * math.log1p(count) / (1.0 + days / 7.0)
+        score = (hit[0] + PALETTE_KIND_WEIGHT.get(it.kind, 0) + it.weight
+                 + boost)
+        scored.append((-score, n, it, title_pos))
+    scored.sort(key=lambda e: (e[0], e[1]))
+    return [(it, pos) for _s, _n, it, pos in scored[:limit]]
+
+
+PALETTE_PATH_EXTS = (".pdf", ".pptx", ".md", ".markdown", ".txt")
+
+
+def palette_is_path(query):
+    """Is the query a path being typed (and not a word)?"""
+    q = query.strip()
+    return q.startswith(("/", "~", "./", "../", "file://"))
+
+
+def path_completions(query, limit=50):
+    """The folders and openable files a half-typed path could mean, as
+    (path, is_dir) — the directory the query is in, filtered by what follows
+    its last slash (fuzzy, so `~/Doc/le` finds lectures/). Hidden entries only
+    when the part being typed starts with a dot.
+    # ceiling: reads at most 2000 entries of a directory; a bigger one is
+    # cut off rather than stalling the keystroke — index it if it matters"""
+    q = query.strip()
+    if q.startswith("file://"):
+        q = Gio.File.new_for_uri(q).get_path() or ""
+    q = os.path.expanduser(q)
+    folder, part = os.path.split(q)
+    folder = folder or "/"
+    try:
+        it = os.scandir(folder)
+    except OSError:
+        return []
+    found = []
+    with it:
+        for n, e in enumerate(it):
+            if n >= 2000:
+                break
+            if e.name.startswith(".") and not part.startswith("."):
+                continue
+            try:
+                is_dir = e.is_dir()
+            except OSError:
+                continue
+            if not is_dir and not e.name.lower().endswith(PALETTE_PATH_EXTS):
+                continue
+            hit = fuzzy_match(part, e.name) if part else (0.0, [])
+            if hit is None:
+                continue
+            found.append((-(hit[0] + (5 if is_dir else 0)), e.name.lower(),
+                          e.path, is_dir))
+    found.sort()
+    return [(p, d) for _s, _n, p, d in found[:limit]]
+
+
+_PALETTE_PAGE_RE = re.compile(r"^\s*(?:p(?:age|\.)?\s*)?(\d{1,6})\s*$", re.I)
+_PALETTE_ZOOM_RE = re.compile(r"^\s*(?:zoom\s*)?(\d{2,3})\s*%\s*$|"
+                              r"^\s*zoom\s+(\d{2,3})\s*%?\s*$", re.I)
+
+
+def palette_argument(query):
+    """A query that IS a command with its argument: ("page", n) for `12`,
+    `p12`, `page 12`; ("zoom", percent) for `zoom 150`, `150%`; else None."""
+    m = _PALETTE_PAGE_RE.match(query)
+    if m:
+        return "page", int(m.group(1))
+    m = _PALETTE_ZOOM_RE.match(query)
+    if m:
+        return "zoom", int(m.group(1) or m.group(2))
+    return None
+
+
+# pen and highlighter colours by name, for `pen red` / `highlighter yellow`.
+# ceiling: a fixed list of everyday names; the colour button has the rest
+PALETTE_COLOURS = {
+    "black": (0.0, 0.0, 0.0), "blue": (0.10, 0.35, 0.85),
+    "red": (0.85, 0.15, 0.15), "green": (0.15, 0.60, 0.25),
+    "orange": (0.95, 0.55, 0.10), "purple": (0.55, 0.25, 0.75),
+    "yellow": (1.0, 0.85, 0.0), "pink": (0.95, 0.40, 0.70),
+    "grey": (0.5, 0.5, 0.5), "white": (1.0, 1.0, 1.0)}
+
+
+def _descendants(widget):
+    """Every widget below `widget`, depth first."""
+    child = widget.get_first_child()
+    while child is not None:
+        yield child
+        yield from _descendants(child)
+        child = child.get_next_sibling()
+
+
+def markdown_headings(text):
+    """(level, title, line index) for each ATX heading of a Markdown text,
+    outside fenced code blocks."""
+    out, fence = [], None
+    for n, line in enumerate(text.splitlines()):
+        stripped = line.lstrip()
+        if stripped.startswith(("```", "~~~")):
+            mark = stripped[:3]
+            fence = None if fence == mark else (fence or mark)
+            continue
+        if fence:
+            continue
+        m = re.match(r"^(#{1,6})\s+(.+?)\s*#*\s*$", line)
+        if m:
+            out.append((len(m.group(1)), m.group(2), n))
+    return out
+
+
 def open_path_corners(pts, tol_frac=0.045, gain=2.5):
     """The corners of an OPEN stroke drawn as a run of straight segments — a
     "path of lines" (row 127). Empty when the stroke reads as one line.
@@ -26527,6 +26736,252 @@ class DocumentSession:
             setattr(self, w, None)
 
 
+def reference_entries(canvas):
+    """The document's bibliography as cited in it: one dict per cited entry —
+    `dest` (its page index), `to` (the point the citation links to), `text`
+    (the entry as printed), `uris` (links inside it), `cited_on` (1-based
+    pages citing it). Shared by the MCP tool and the command palette, so the
+    two read references the same way."""
+    sources, targets = canvas._backlink_index()
+    out = []
+    for key, (dest, to, kind) in targets.items():
+        if kind != "cite" or to is None:
+            continue
+        page = canvas.document[dest]
+        layout = canvas._page_layout(dest)
+        entry = link_preview_clip(page, to, kind, layout,
+                                  max_h=page.rect.height)
+        text = " ".join(region_text(layout[0], entry).split())
+        uris = [l.get("uri") for l in page.get_links()
+                if l.get("kind") == fitz.LINK_URI
+                and link_inside(l["from"], entry)]
+        out.append({"dest": dest, "to": to, "text": text, "uris": uris,
+                    "cited_on": sorted({p + 1 for p, _r
+                                        in sources.get(key, [])})})
+    return out
+
+
+PALETTE_CSS = """
+.palette-backdrop { background: alpha(black, 0.10); }
+.palette-card {
+    background: @popover_bg_color;
+    color: @popover_fg_color;
+    border-radius: 14px;
+    padding: 6px;
+    box-shadow: 0 10px 36px alpha(black, 0.28), 0 0 0 1px alpha(currentColor, 0.07);
+    opacity: 0;
+    transform: translateY(-6px) scale(0.98);
+    transition: opacity 100ms ease-out, transform 100ms ease-out;
+}
+.palette-card.shown { opacity: 1; transform: none; }
+.palette-entry, .palette-entry:focus-within {
+    font-size: 1.3em;
+    padding: 8px 10px;
+    min-height: 0;
+    background: none;
+    box-shadow: none;
+    outline: none;
+    caret-color: @accent_color;
+}
+.palette-list { background: none; }
+.palette-list > row {
+    border-radius: 8px;
+    padding: 5px 10px;
+    min-height: 0;
+}
+.palette-list > row:selected { background: alpha(currentColor, 0.09); }
+.palette-icon { opacity: 0.55; }
+.palette-hint { opacity: 0.5; font-size: 0.88em; font-feature-settings: "tnum"; }
+"""
+
+
+class CommandPalette(Gtk.Box):
+    """Ctrl+Space (row 228): one field, one list — files, tabs, actions,
+    settings, tools, the document's pages, chapters, bookmarks, headings and
+    references, ranked by `palette_rank`. A card floating over the page, not
+    a dialog and not a popover (a popover cannot be presented in the
+    headless test compositor, and a dialog is more chrome than one field).
+
+    The palette knows nothing about Sidemark: `source(query)` (the window's
+    `_palette_items`) returns the candidates, `on_pick(item, alt)` runs one.
+    It owns only the keys, the list and the look. Enter runs the selection,
+    Alt+Enter its second choice, Tab completes a path, Esc or a click
+    outside closes."""
+
+    def __init__(self, source, on_pick, on_close):
+        super().__init__(orientation=Gtk.Orientation.VERTICAL)
+        self._source, self._on_pick, self._on_close = source, on_pick, on_close
+        self._shown = []                  # [(item, positions)] as listed
+        self.add_css_class("palette-backdrop")
+        self.set_hexpand(True)
+        self.set_vexpand(True)
+        self.card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        self.card.add_css_class("palette-card")
+        self.card.set_halign(Gtk.Align.CENTER)
+        self.card.set_valign(Gtk.Align.START)
+        self.card.set_margin_top(64)
+        self.card.set_size_request(560, -1)
+        self.append(self.card)
+        self.entry = Gtk.Text()
+        self.entry.add_css_class("palette-entry")
+        self.entry.set_placeholder_text("Open, jump, do…")
+        self.entry.connect("changed", lambda _e: self.refresh())
+        self.entry.connect("activate", lambda _e: self.pick(False))
+        self.card.append(self.entry)
+        self.list = Gtk.ListBox()
+        self.list.add_css_class("palette-list")
+        self.list.set_selection_mode(Gtk.SelectionMode.BROWSE)
+        self.list.connect("row-activated",
+                          lambda _l, row: self.pick(False, row.get_index()))
+        self.card.append(self.list)
+        keys = Gtk.EventControllerKey()
+        keys.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+        keys.connect("key-pressed", self._on_key)
+        self.add_controller(keys)
+        click = Gtk.GestureClick()
+        click.connect("pressed", self._on_backdrop_press)
+        self.add_controller(click)
+        provider = Gtk.CssProvider()
+        provider.load_from_data(PALETTE_CSS.encode())
+        _display_provider_while_realized(
+            self, provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        self._accent = None
+
+    # ── showing ───────────────────────────────────────────────────────────
+    def open(self, text=""):
+        self.set_visible(True)
+        self.entry.set_text(text)
+        self.entry.set_position(-1)
+        self.refresh()
+        self.entry.grab_focus()
+        # the fade/rise: add the class a frame after mapping, or there is
+        # no "before" for the transition to start from
+        GLib.timeout_add(16, lambda: self.card.add_css_class("shown") and False)
+
+    def close(self):
+        if not self.get_visible():
+            return
+        self.card.remove_css_class("shown")   # gone at once, no fade out
+        self.set_visible(False)
+        self._on_close()
+
+    def _on_backdrop_press(self, gesture, _n, x, y):
+        ok, bounds = self.card.compute_bounds(self)
+        if ok and bounds.contains_point(Graphene.Point().init(x, y)):
+            return
+        gesture.set_state(Gtk.EventSequenceState.CLAIMED)
+        self.close()
+
+    # ── the list ──────────────────────────────────────────────────────────
+    def refresh(self):
+        self._shown = self._source(self.entry.get_text())
+        child = self.list.get_first_child()
+        while child is not None:
+            nxt = child.get_next_sibling()
+            self.list.remove(child)
+            child = nxt
+        for item, pos in self._shown:
+            self.list.append(self._row(item, pos))
+        first = self.list.get_row_at_index(0)
+        if first is not None:
+            self.list.select_row(first)
+        self.list.set_visible(bool(self._shown))
+
+    def _accent_hex(self):
+        if self._accent is None:
+            try:
+                c = Adw.StyleManager.get_default().get_accent_color_rgba()
+                self._accent = "#%02x%02x%02x" % (
+                    int(c.red * 255), int(c.green * 255), int(c.blue * 255))
+            except Exception:
+                self._accent = ""
+        return self._accent
+
+    def _row(self, item, pos):
+        box = Gtk.Box(spacing=10)
+        icon = Gtk.Image()
+        theme = Gtk.IconTheme.get_for_display(Gdk.Display.get_default())
+        if item.icon and theme.has_icon(item.icon):
+            icon.set_from_icon_name(item.icon)
+        icon.add_css_class("palette-icon")
+        box.append(icon)
+        title = Gtk.Label(xalign=0, hexpand=True)
+        title.set_ellipsize(Pango.EllipsizeMode.END)
+        title.set_markup(self._marked(item.title, pos))
+        box.append(title)
+        if item.hint:
+            hint = Gtk.Label(label=item.hint, xalign=1)
+            hint.set_ellipsize(Pango.EllipsizeMode.START)
+            hint.set_max_width_chars(30)
+            hint.add_css_class("palette-hint")
+            box.append(hint)
+        row = Gtk.ListBoxRow()
+        row.set_child(box)
+        return row
+
+    def _marked(self, text, pos):
+        """The title with its matched letters bold, in the accent colour."""
+        hits, out = set(pos), []
+        acc = self._accent_hex()
+        open_ = (f'<span foreground="{acc}" weight="bold">' if acc
+                 else '<span weight="bold">')
+        for i, ch in enumerate(text):
+            esc = GLib.markup_escape_text(ch)
+            out.append(open_ + esc + "</span>" if i in hits else esc)
+        return "".join(out)
+
+    def selected_index(self):
+        row = self.list.get_selected_row()
+        return row.get_index() if row is not None else -1
+
+    def _move(self, delta):
+        n = len(self._shown)
+        if not n:
+            return
+        i = (self.selected_index() + delta) % n
+        self.list.select_row(self.list.get_row_at_index(i))
+
+    def pick(self, alt, index=None):
+        i = self.selected_index() if index is None else index
+        if not 0 <= i < len(self._shown):
+            return
+        item = self._shown[i][0]
+        if alt and item.alt is None:
+            return
+        keep_open = self._on_pick(item, alt)
+        if keep_open:
+            self.refresh()
+        else:
+            self.close()
+
+    def _on_key(self, _ctrl, keyval, _code, state):
+        if keyval == Gdk.KEY_Escape:
+            self.close()
+            return True
+        if keyval in (Gdk.KEY_Down, Gdk.KEY_KP_Down) or (
+                keyval == Gdk.KEY_n and state & Gdk.ModifierType.CONTROL_MASK):
+            self._move(1)
+            return True
+        if keyval in (Gdk.KEY_Up, Gdk.KEY_KP_Up) or (
+                keyval == Gdk.KEY_p and state & Gdk.ModifierType.CONTROL_MASK):
+            self._move(-1)
+            return True
+        if keyval in (Gdk.KEY_Return, Gdk.KEY_KP_Enter):
+            self.pick(bool(state & Gdk.ModifierType.ALT_MASK))
+            return True
+        if keyval == Gdk.KEY_Tab:
+            i = self.selected_index()
+            if 0 <= i < len(self._shown):
+                item = self._shown[i][0]
+                if item.kind == "path":
+                    self.entry.set_text(item.key + ("/" if item.icon ==
+                                                    "folder-symbolic" else ""))
+                    self.entry.set_position(-1)
+            return True
+        return False
+
+
+
 class PDFEditorWindow(Adw.ApplicationWindow):
     # per-document attributes proxied to self._active_session (see DocumentSession)
     for _n in DocumentSession.STATE + DocumentSession.WIDGETS:
@@ -26900,8 +27355,13 @@ class PDFEditorWindow(Adw.ApplicationWindow):
         msep.set_margin_bottom(2)
         menu_box.append(msep)
 
+        # every verb of this menu, for the command palette (row 228): the
+        # palette offers exactly what the menu does, by the same callbacks
+        self._menu_entries = []
+
         def _menu_item(label, callback, tooltip=None):
             item = Gtk.Button()
+            self._menu_entries.append((label, callback, tooltip or "", item))
             item.add_css_class("flat")
             item.set_child(Gtk.Label(label=label, xalign=0))
             item.connect("clicked", lambda _b: callback())
@@ -28670,6 +29130,7 @@ class PDFEditorWindow(Adw.ApplicationWindow):
             ("Shift+Click",   "Fit page"),
             ("Escape",        "Back to where you were (e.g. out of a zoom-to-region)"),
             ("File",          None),
+            ("Ctrl+Space",    "Command palette — open, jump, do anything"),
             ("Ctrl+O",        "Open file…"),
             ("Ctrl+Shift+O",  "Open recent…"),
             ("Ctrl+Alt+O",    "Open the path on the clipboard"),
@@ -30795,6 +31256,14 @@ class PDFEditorWindow(Adw.ApplicationWindow):
         the capture phase so the notes editor can't swallow them first. Only these
         specific keys are consumed; every other key passes through to typing."""
         ctrl_held = bool(state & Gdk.ModifierType.CONTROL_MASK)
+        # the command palette is typed into: every key is its, save the one
+        # that closes it — or Ctrl+V would paste ink onto the page and the
+        # arrows turn pages behind it
+        if self._palette is not None and self._palette.get_visible():
+            if ctrl_held and keyval == Gdk.KEY_space:
+                self._palette.close()
+                return True
+            return False
         shift_held = bool(state & Gdk.ModifierType.SHIFT_MASK)
         if keyval == Gdk.KEY_F12:
             # a capture for a bug report: a key, not a button — it is pressed
@@ -30809,6 +31278,10 @@ class PDFEditorWindow(Adw.ApplicationWindow):
             # close the current tab (with its own unsaved-changes prompt); the
             # window closes once its last tab is gone.
             self._close_active_tab()
+            return True
+        if (ctrl_held and keyval == Gdk.KEY_space
+                and not state & Gdk.ModifierType.SHIFT_MASK):
+            self._palette_toggle()
             return True
         if ctrl_held and keyval in (Gdk.KEY_k, Gdk.KEY_K):
             # start a [[link]] wherever you are — window-level, because the
@@ -34148,9 +34621,24 @@ class PDFEditorWindow(Adw.ApplicationWindow):
     def _on_smoothing_changed(self, scale):
         self._set_pen_setting("smoothing", scale.get_value() / 100.0)
 
-    def _show_settings(self):
+    def _show_settings(self, focus=None):
+        """Open Settings — with the row titled `focus` focused (so scrolled to)
+        when the command palette asked for one."""
+        dlg = self._build_settings_dialog()
+        dlg.present(self)
+        if focus:
+            row = next((r for r in _descendants(dlg.settings_page)
+                        if isinstance(r, Adw.PreferencesRow)
+                        and r.get_title() == focus), None)
+            if row is not None:
+                GLib.idle_add(lambda: row.grab_focus() and False)
+        return dlg
+
+    def _build_settings_dialog(self):
         """The Settings dialog — every standing preference that is not the
         pen's (the pen keeps its own popover, beside the thing it changes).
+        Built, not shown: the command palette also reads its rows (row 228),
+        so the dialog is the one place a setting is described.
 
         An `Adw.PreferencesDialog`, not a popover: it is laid out inside the
         window, so it opens whole wherever the window sits on the screen. Rows
@@ -34160,6 +34648,9 @@ class PDFEditorWindow(Adw.ApplicationWindow):
         dlg.set_title("Settings")
         page = Adw.PreferencesPage()
         dlg.add(page)
+        # the rows are walked from HERE: a dialog not yet presented shows no
+        # children to a widget walk, its page does
+        dlg.settings_page = page
 
         pages = Adw.PreferencesGroup(title="Pages")
         ruling = Adw.ComboRow(title="Ruling")
@@ -34266,8 +34757,6 @@ class PDFEditorWindow(Adw.ApplicationWindow):
                      _save_setting("swap_page_buttons", r.get_active()))
         mouse.add(swap)
         page.add(mouse)
-
-        dlg.present(self)
         return dlg
 
     def _on_page_bg_changed(self, index):
@@ -37001,6 +37490,388 @@ class PDFEditorWindow(Adw.ApplicationWindow):
 
     # ── search ────────────────────────────────────────────────────────────────
 
+    # ── the command palette (row 228) ────────────────────────────────────────
+    # CommandPalette is the look and the keys; everything Sidemark-specific is
+    # here: what is offered (_palette_items) and what picking it does.
+
+    _palette = None
+
+    def _palette_toggle(self, text=""):
+        if self._palette is not None and self._palette.get_visible():
+            self._palette.close()
+            return
+        if self._palette is None:
+            self._palette = CommandPalette(self._palette_items,
+                                           self._palette_pick,
+                                           self._palette_closed)
+            self._palette.set_visible(False)
+            self._present_overlay.add_overlay(self._palette)
+        self._palette_back = self.get_focus()
+        self._palette_static = None       # built on first use, per opening
+        self._palette_refs = None
+        self._palette_usage = _load_settings().get("palette_usage", {})
+        if not isinstance(self._palette_usage, dict):
+            self._palette_usage = {}
+        self._palette.open(text)
+
+    def _palette_closed(self):
+        self._palette_static = None
+        back = getattr(self, "_palette_back", None)
+        self._palette_back = None
+        if back is not None and back.get_root() is self and back.get_mapped():
+            back.grab_focus()
+        elif self._text_page is not None:
+            self._notes_view.grab_focus()
+        else:
+            self.canvas.grab_focus()
+
+    def _palette_pick(self, item, alt):
+        """Run a picked item and learn it. True keeps the palette open (a
+        folder picked in a path: you go on typing in it)."""
+        usage = self._palette_usage
+        count = usage.get(item.key, [0, 0])[0] if isinstance(
+            usage.get(item.key), list) else 0
+        usage[item.key] = [count + 1, time.time()]
+        if len(usage) > 300:              # forget the least recently used
+            for k in sorted(usage, key=lambda k: usage[k][1])[:len(usage) - 300]:
+                del usage[k]
+        _save_setting("palette_usage", usage)
+        fn = item.alt if alt and item.alt else item.run
+        try:
+            return bool(fn())
+        except Exception:
+            logger.error("palette: %s failed:\n%s", item.title,
+                         traceback.format_exc())
+            self._toast(f"{item.title} did not work")
+            return False
+
+    @staticmethod
+    def _palette_short(path):
+        home = os.path.expanduser("~")
+        return "~" + path[len(home):] if path.startswith(home) else path
+
+    def _palette_items(self, query):
+        """What the palette lists for `query`: [(item, matched positions)]."""
+        q = query.strip()
+        if palette_is_path(q):
+            return self._palette_path_items(q)
+        if self._palette_static is None:
+            self._palette_static = self._palette_build_static()
+        static = self._palette_static
+        if not q:
+            first = [it for it in static if it.kind in ("tab", "file")]
+            used = sorted((it for it in static if it.key in self._palette_usage
+                           and it.kind not in ("tab", "file")),
+                          key=lambda it: -self._palette_usage[it.key][1])
+            return [(it, []) for it in (first + used)[:PALETTE_ROWS]]
+        items = list(static)
+        arg = self._palette_argument_item(q)
+        if len(q) >= 3:
+            items += self._palette_references()
+        ranked = palette_rank(q, items, self._palette_usage,
+                              limit=PALETTE_ROWS - 1 - (arg is not None))
+        out = ([(arg, [])] if arg is not None else []) + ranked
+        out.append((PaletteItem(
+            "search", f"Search “{q}”", "search", icon="system-search-symbolic",
+            hint="in this page" if self._text_mode else "in this document",
+            run=lambda: self._palette_search(q)), []))
+        return out
+
+    def _palette_search(self, q):
+        self._show_search()
+        self._search_entry.set_text(q)
+        self._search_entry.set_position(-1)
+
+    def _palette_argument_item(self, q):
+        """`12` → go to page 12, `zoom 150` → 150 %, as one item."""
+        arg = palette_argument(q)
+        if arg is None:
+            return None
+        kind, n = arg
+        if kind == "page":
+            if self._text_mode or not self.canvas.document:
+                return None
+            if not 1 <= n <= self.canvas.n_pages:
+                return None
+            return PaletteItem("page", f"Go to page {n}", "page",
+                               icon="go-jump-symbolic",
+                               hint=f"of {self.canvas.n_pages}",
+                               run=lambda: self._go_to_page(n - 1))
+        return PaletteItem("zoom", f"Zoom to {n} %", "zoom",
+                           icon="zoom-in-symbolic",
+                           run=lambda: self._palette_zoom(n / 100.0))
+
+    def _palette_zoom(self, z):
+        if self._text_page is not None:
+            self._text_page.set_zoom(z)
+            return
+        c = self.canvas
+        if not c.page or not c.scale:
+            return
+        c._zoom_at(z / c.scale, c.get_width() / 2, c.get_height() / 2)
+
+    def _palette_path_items(self, q):
+        """A path being typed: the file itself if it exists, then the
+        folders and openable files it could go on to."""
+        full = os.path.expanduser(
+            (Gio.File.new_for_uri(q).get_path() or "") if q.startswith("file://")
+            else q)
+        out = []
+        if os.path.isfile(full):
+            out.append((PaletteItem(
+                "path", f"Open {os.path.basename(full)}", full,
+                icon="document-open-symbolic",
+                hint=self._palette_short(os.path.dirname(full)),
+                run=lambda: self.open_file_in_tab(full),
+                alt=lambda: self.open_file(full)), []))
+        part = os.path.basename(full)
+        for path, is_dir in path_completions(q, limit=PALETTE_ROWS * 4):
+            name = os.path.basename(path)
+            hit = fuzzy_match(part, name) if part else None
+            if is_dir:
+                def run(p=path):
+                    self._palette.entry.set_text(self._palette_short(p) + "/")
+                    self._palette.entry.set_position(-1)
+                    return True            # keep going, inside it
+                item = PaletteItem("path", name + "/", path,
+                                   icon="folder-symbolic", run=run)
+            else:
+                item = PaletteItem("path", name, path,
+                                   icon="document-open-symbolic",
+                                   hint=self._palette_short(os.path.dirname(path)),
+                                   run=lambda p=path: self.open_file_in_tab(p),
+                                   alt=lambda p=path: self.open_file(p))
+            out.append((item, hit[1] if hit else []))
+        return out[:PALETTE_ROWS]
+
+    def _palette_build_static(self):
+        """Everything that does not depend on the query — built once per
+        opening, so typing only ranks."""
+        items = []
+        open_paths = set()
+        for s in self._sessions:
+            path = s._path or s._notes_path or ""
+            open_paths.add(path)
+            if s is self._active_session:
+                continue
+            items.append(PaletteItem(
+                "tab", os.path.basename(path) or "Untitled", "tab:" + path,
+                icon="view-paged-symbolic", hint="open tab",
+                search=path, run=lambda s=s: self._activate_session_tab(s)))
+        for it in _load_recent():
+            path = it["path"]
+            if path in open_paths:
+                continue
+            items.append(PaletteItem(
+                "file", os.path.basename(path), "file:" + path,
+                icon="document-open-symbolic",
+                hint=self._palette_short(os.path.dirname(path)), search=path,
+                run=lambda p=path: self.open_file_in_tab(p),
+                alt=lambda p=path: self.open_file(p)))
+        items += self._palette_actions()
+        items += self._palette_settings()
+        items += self._palette_tools()
+        items += self._palette_contents()
+        return items
+
+    _SHORTCUT_IN_TOOLTIP = re.compile(r"\(((?:Ctrl|Alt|Shift|F\d)[^)]*)\)\s*$")
+
+    def _palette_actions(self):
+        """The ☰ menu's verbs (by its own callbacks) and the keyboard-only
+        ones, each with its shortcut as the hint — so it also teaches it."""
+        items = []
+        skip = {"Open recent", "Bookmarks"}   # the palette lists those itself
+        for label, cb, tip, widget in getattr(self, "_menu_entries", []):
+            if label in skip or not widget.get_visible():
+                continue
+            m = self._SHORTCUT_IN_TOOLTIP.search(tip)
+            run = cb
+            if label == "Keyboard shortcuts":
+                run = lambda cb=cb: (self._menu_pop.popup(), cb())
+            items.append(PaletteItem(
+                "action", label.rstrip("…"), "menu:" + label,
+                icon="system-run-symbolic", hint=m.group(1) if m else "",
+                search=tip, run=run))
+        pdf = not self._text_mode
+        c = self.canvas
+
+        def toggle(btn):
+            return lambda: btn.set_active(not btn.get_active())
+        extra = [
+            ("Undo", "Ctrl+Z", self._global_undo, True),
+            ("Redo", "Ctrl+Y", self._global_redo, True),
+            ("Find in document", "Ctrl+F", self._show_search, True),
+            ("Save as…", "Ctrl+Shift+S", self._on_save_as, True),
+            ("Open the path on the clipboard", "Ctrl+Alt+O",
+             self._open_from_clipboard, True),
+            ("Close tab", "Ctrl+W", self._close_active_tab, True),
+            ("Reopen closed tab", "Ctrl+Shift+T", self._reopen_closed_tab, True),
+            ("Reload Sidemark", "Ctrl+R", self._reload, True),
+            ("Present", "F5", toggle(self._present_btn), True),
+            ("Outline and thumbnails", "Ctrl+T", toggle(self._toc_btn), True),
+            ("Next page", "PageDown", lambda: self._nav_page(1), True),
+            ("Previous page", "PageUp", lambda: self._nav_page(-1), True),
+            ("Back to where you were", "Alt+Left",
+             lambda: self._history_surface().go_back(), True),
+            ("Forward again", "Alt+Right",
+             lambda: self._history_surface().go_forward(), True),
+            ("Capture for a bug report", "F12", self.capture_diagnostics, True),
+            ("Fit page", "Shift+Click", c.zoom_to_fit, pdf),
+            ("Reset zoom", "Ctrl+0",
+             lambda: self._text_page and self._text_page.set_zoom(1.0),
+             not pdf),
+            ("Notes panel", "Ctrl+\\", toggle(self._notes_toggle), pdf),
+            ("Bookmark this page", "Ctrl+B", self._toggle_bookmark,
+             pdf and self._can_bookmark()),
+            ("Add a blank page after this one", "Ctrl+Shift+N",
+             self._add_blank_page, pdf),
+            ("Delete this page", "Ctrl+Shift+Del", self._delete_current_page,
+             pdf),
+        ]
+        for title, keys, fn, ok in extra:
+            if ok:
+                items.append(PaletteItem("action", title, "act:" + title,
+                                         icon="system-run-symbolic",
+                                         hint=keys, run=fn))
+        return items
+
+    def _palette_settings(self):
+        """Every row of Settings, read off the dialog itself: an on/off one
+        flips right here; any other opens Settings at that row."""
+        dlg = self._build_settings_dialog()
+        items = []
+        for row in _descendants(dlg.settings_page):
+            if not isinstance(row, Adw.PreferencesRow) or not row.get_title():
+                continue
+            title = row.get_title()
+            sub = row.get_subtitle() if hasattr(row, "get_subtitle") else ""
+            if isinstance(row, Adw.SwitchRow):
+                def flip(r=row, t=title, keep=dlg):
+                    r.set_active(not r.get_active())
+                    self._toast(f"{t}: {'on' if r.get_active() else 'off'}")
+                items.append(PaletteItem(
+                    "setting", title, "set:" + title,
+                    icon="emblem-system-symbolic",
+                    hint="on" if row.get_active() else "off",
+                    search=sub or "", run=flip))
+            else:
+                items.append(PaletteItem(
+                    "setting", title, "set:" + title,
+                    icon="emblem-system-symbolic", hint="Settings",
+                    search=sub or "",
+                    run=lambda t=title: self._show_settings(focus=t)))
+        return items
+
+    def _palette_tools(self):
+        """The toolbar's tools — picking one does what a plain click on its
+        button does: puts it on the left button (`_set_tool_mode`). Plus the
+        pen and highlighter colours by name."""
+        mode = "text" if self._text_mode else "pdf"
+        items = []
+        for tool in TOOL_BAR_ORDER:
+            widget = getattr(self, TOOL_WIDGET.get(tool, ""), None)
+            if not tool_in_mode(tool, mode) or (widget is not None
+                                                and not widget.get_visible()):
+                continue
+            items.append(PaletteItem(
+                "tool", TOOL_LABELS.get(tool, tool), "tool:" + tool,
+                icon="input-mouse-symbolic", hint="left button",
+                run=lambda t=tool: self._set_tool_mode(t)))
+
+        def colour(tool, key, rgb):
+            def run():
+                self._set_tool_mode(tool)
+                self._set_pen_setting(key, rgb)
+                self._sync_pen_popover()
+                self._color_swatch.queue_draw()
+            return run
+        for name, rgb in PALETTE_COLOURS.items():
+            items.append(PaletteItem(
+                "tool", f"Pen · {name}", "pen:" + name, weight=-15,
+                icon="color-select-symbolic", hint="pen colour",
+                run=colour("pen", "pen_color", rgb)))
+            items.append(PaletteItem(
+                "tool", f"Highlighter · {name}", "hl:" + name, weight=-15,
+                icon="color-select-symbolic", hint="highlighter colour",
+                run=colour("highlighter", "hl_color", rgb)))
+        return items
+
+    def _palette_contents(self):
+        """Where you can go in THIS document: its chapters and bookmarks
+        (PDF) and its notes' headings (both modes)."""
+        items = []
+        if not self._text_mode and self.canvas.document:
+            for entry in self.canvas.get_toc():
+                lvl, title, page = entry[0], entry[1], entry[2]
+                if not title or page < 1:
+                    continue
+                items.append(PaletteItem(
+                    "chapter", title.strip(), f"toc:{page}:{title}",
+                    icon="view-list-symbolic", hint=f"p. {page}",
+                    weight=-2 * (lvl - 1),
+                    run=lambda i=page - 1: self._go_to_page(i)))
+            if self._can_bookmark():
+                for idx, name in self.notes_model.bookmarks():
+                    items.append(PaletteItem(
+                        "bookmark", name or f"Page {idx + 1}",
+                        f"bm:{idx}", icon="starred-symbolic",
+                        hint=f"p. {idx + 1}",
+                        run=lambda i=idx: self._go_to_page(i)))
+        view = self._notes_view
+        if view is not None:
+            buf = view.get_buffer()
+            text = buf.get_text(buf.get_start_iter(), buf.get_end_iter(), True)
+            for lvl, title, line in markdown_headings(text):
+                items.append(PaletteItem(
+                    "heading", title, f"h:{line}:{title}",
+                    icon="format-justify-left-symbolic",
+                    hint="heading" if self._text_mode else "notes",
+                    weight=-2 * (lvl - 1),
+                    run=lambda n=line: self._palette_to_line(n)))
+        return items
+
+    def _palette_to_line(self, n):
+        view = self._notes_view
+        if self._notes_toggle is not None and not self._text_mode \
+                and not self._notes_toggle.get_active():
+            self._notes_toggle.set_active(True)
+        buf = view.get_buffer()
+        ok, it = buf.get_iter_at_line(n)
+        if not ok:
+            return
+        buf.place_cursor(it)
+        view.scroll_to_mark(buf.get_insert(), 0.1, True, 0.0, 0.1)
+        view.grab_focus()
+        self._palette_back = None          # the heading keeps the focus
+
+    def _palette_references(self):
+        """The document's cited references, read once per opening and only
+        once three letters are typed: it reads every page with a citation
+        target, which a palette that opens at a keystroke must not pay for
+        on every opening."""
+        if self._palette_refs is not None:
+            return self._palette_refs
+        self._palette_refs = []
+        if self._text_mode or not self.canvas.document:
+            return self._palette_refs
+        try:
+            refs = reference_entries(self.canvas)
+        except Exception:
+            logger.warning("palette: references unreadable:\n%s",
+                           traceback.format_exc())
+            refs = []
+        for ref in refs:
+            text = ref["text"]
+            to = ref["to"]
+            self._palette_refs.append(PaletteItem(
+                "reference", text[:110] + ("…" if len(text) > 110 else ""),
+                f"ref:{ref['dest']}:{text[:40]}", icon="emblem-documents-symbolic",
+                hint=f"ref. p. {ref['dest'] + 1}",
+                run=lambda d=ref["dest"], y=getattr(to, "y", None):
+                    self.canvas.follow_goto(d, y)))
+        return self._palette_refs
+
+
     def _show_search(self):
         # a text page has no PDF to search, and a placeholder that promises one
         # is the kind of small lie that makes a feature feel broken
@@ -38139,23 +39010,13 @@ class McpBridge:
     def _list_references(self, document=None):
         _w, s = self._pick(document)
         c = self._pdf(s)
-        sources, targets = c._backlink_index()
         out = []
-        for key, (dest, to, kind) in targets.items():
-            if kind != "cite" or to is None:
-                continue
-            page = c.document[dest]
-            layout = c._page_layout(dest)
-            entry = link_preview_clip(page, to, kind, layout,
-                                      max_h=page.rect.height)
-            text = " ".join(region_text(layout[0], entry).split())
-            uris = [l.get("uri") for l in page.get_links()
-                    if l.get("kind") == fitz.LINK_URI
-                    and link_inside(l["from"], entry)]
+        for ref in reference_entries(c):
+            text, uris = ref["text"], ref["uris"]
             item = c._zotero_match(text, uris)
             out.append({
-                "entry": text, "on_page": dest + 1,
-                "cited_on": sorted({p + 1 for p, _r in sources.get(key, [])}),
+                "entry": text, "on_page": ref["dest"] + 1,
+                "cited_on": ref["cited_on"],
                 "links": [u for u in uris if u],
                 "zotero": ({"title": item["title"], "has_pdf": bool(item["pdf"])}
                            if item else None)})

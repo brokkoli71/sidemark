@@ -225,6 +225,15 @@
     one thing this design does not allow. Tools change by binding them. (The
     README documented both for a while after they stopped existing; if a
     shortcut is reintroduced it has to come from the table, not beside it.)
+  - **The command palette (Ctrl+Space, row 228) is a second ENTRY to the
+    one tables, never a second table.** Its tools go through
+    `_set_tool_mode` (a plain click on the button), its actions are the ☰
+    menu's own entries (`_menu_entries`, registered by `_menu_item`) plus the
+    keyboard-only verbs, its settings are read off the Settings dialog's rows
+    (`_build_settings_dialog().settings_page` — an unpresented dialog shows no
+    children to a walk, its page does). While it is open `_on_global_key`
+    hands it every key but Ctrl+Space, or Ctrl+V pastes ink onto the page and
+    PageUp turns it behind the palette.
   - `TOOL_MODES` drives the bar order, the `_MODE_CHROME` tool rows and the
     resolver, so a tool cannot be in the bar and missing from the grammar.
     `"select"` is an alias of `"text"` — one I-beam button serves both modes.

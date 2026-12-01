@@ -263,6 +263,7 @@ the plain `[[…]]` text, so links round-trip through Obsidian.
 
 | Key | Action |
 |-----|--------|
+| `Ctrl+Space` | Command palette: type to open a file or path, switch tab, run any action, flip a setting, pick a tool or colour, or jump to a page, chapter, bookmark, heading or reference |
 | `Ctrl+O` | Open file (in a new tab) |
 | `Ctrl+Shift+O` | Open recent |
 | `Ctrl+Alt+O` | Open the file whose path is on the clipboard |
