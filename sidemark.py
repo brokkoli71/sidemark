@@ -7248,7 +7248,26 @@ def _form_clear_value(doc, xref):
 # every `Tf` is zero is wrapped in `q 3 Tr … Q` (render mode 3: invisible),
 # which is what the PDF meant. Text extraction, search and selection still
 # read the untouched document — only what gets PAINTED is masked.
-_ZERO_TF = re.compile(rb"(?<![\w.+-])[-+]?(?:0+(?:\.0*)?|\.0+)\s+Tf\b")
+_TF_OPERAND = re.compile(rb"([-+]?[\d.]+)\s+\Z")
+_ZERO_NUMBER = re.compile(rb"[-+]?(?:0+\.?0*|\.0+)")
+
+
+def _has_zero_size_text(content):
+    """True if `content` sets a font size of exactly zero anywhere. Walks the
+    `Tf` operators with bytes.find rather than one regex over the stream: a
+    poster page runs to 20+ MB of content and a lookbehind regex took 0.6 s
+    on it, on every render."""
+    i = content.find(b"Tf")
+    while i != -1:
+        m = _TF_OPERAND.search(content, max(0, i - 24), i)
+        if (m and _ZERO_NUMBER.fullmatch(m.group(1))
+                and (m.start() == 0
+                     or content[m.start() - 1] in b" \t\r\n\f\x00/]>)")):
+            return True
+        i = content.find(b"Tf", i + 2)
+    return False
+
+
 _TF_SIZE = re.compile(rb"(?<![\w.])([-+]?(?:\d+\.?\d*|\.\d+))\s+Tf\b")
 # a BT…ET text object; the lookbehind keeps it off names like /BTx
 _TEXT_OBJECT = re.compile(rb"(?<![^\s\]>)}])BT\b.*?\bET\b", re.S)
@@ -7261,7 +7280,7 @@ def _mask_zero_size_text(content):
     # ceiling: only the page's own content stream is masked, not Form
     XObjects it draws, and an `ET` inside a literal string ends the match
     early; mask inside forms / tokenise properly if a file ever needs it."""
-    if not _ZERO_TF.search(content):
+    if not _has_zero_size_text(content):
         return None
     hits = 0
 
@@ -7296,15 +7315,40 @@ def _mask_zero_size_text_in_place(page):
 # document holds no weakrefs, hence the bounded dict rather than a weak one.
 _MASKED_PAGES = {}
 _MASKED_PAGES_MAX = 8
+# pages known to have NO zero-size text, keyed on their content streams'
+# xrefs and /Length — so the usual page skips reading its content at all
+# (80 ms for a 20 MB poster page, on every zoom step). Only this negative is
+# keyed so cheaply: a same-length rewrite that adds `0 Tf` would at worst go
+# unmasked, while a page that IS masked is always checked against its full
+# content, so a stale copy can never be painted.
+_ZERO_FREE_PAGES = set()
+_ZERO_FREE_MAX = 512
+
+
+def _content_key(page):
+    doc = page.parent
+    parts = [doc.name, page.xref]
+    for xref in page.get_contents():
+        kind, val = doc.xref_get_key(xref, "Length")
+        if kind == "xref":
+            val = doc.xref_object(int(val.split()[0]))
+        parts += [xref, val]
+    return tuple(parts)
 
 
 def _paintable_page(page):
     """The page to RASTERISE `page`'s content from: `page` itself, or — when
     it carries zero-size text — a cached copy with that text masked (see
-    _ZERO_TF). Only its content is meant to be painted; annotations and
+    _has_zero_size_text). Only its content is meant to be painted; annotations and
     widgets come from the real page, which is the live one."""
+    free_key = _content_key(page)
+    if free_key in _ZERO_FREE_PAGES:
+        return page
     content = page.read_contents()
-    if not _ZERO_TF.search(content):
+    if not _has_zero_size_text(content):
+        if len(_ZERO_FREE_PAGES) >= _ZERO_FREE_MAX:
+            _ZERO_FREE_PAGES.clear()
+        _ZERO_FREE_PAGES.add(free_key)
         return page
     key = (page.parent.name, page.xref, hashlib.sha1(content).digest())
     shadow = _MASKED_PAGES.get(key)
