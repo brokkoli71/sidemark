@@ -22223,6 +22223,67 @@ class TestTextFirstMode(unittest.TestCase):
 
             self._run_in_window(body)
 
+    def test_a_window_a_crash_left_open_comes_back_with_ctrl_shift_t(self):
+        """A crash never reaches _destroy_all, so an open window is kept on
+        disk as it changes; the file a DEAD process left is moved onto the
+        closed stack at the next start, and a clean close leaves none."""
+        with tempfile.TemporaryDirectory() as d, \
+                mock.patch.dict(os.environ, {"XDG_STATE_HOME": d}):
+            def body(win):
+                app = win.get_application()
+                a = os.path.join(d, "a.md")
+                with open(a, "w") as f:
+                    f.write("x\n")
+                w = PDFEditorWindow(app)
+                w._do_open_file(a)
+                self._settle(100)
+                w._record_live()
+                own = sidemark._live_windows_path()
+                with open(own) as f:
+                    self.assertIn(os.path.abspath(a),
+                                  [t["path"] for st in json.load(f)
+                                   for t in st["tabs"]])
+                # this process is alive: its windows are not adopted
+                self.assertEqual(sidemark._adopt_crashed_windows(), 0)
+                # the same record under a pid that has since died
+                p = subprocess.Popen(["true"])
+                p.wait()
+                with open(own) as f:
+                    left = f.read()
+                dead = sidemark._live_windows_path(p.pid)
+                with open(dead, "w") as f:
+                    f.write(left)
+                self.assertEqual(sidemark._adopt_crashed_windows(), 1)
+                self.assertFalse(os.path.exists(dead))
+                stack = sidemark._load_closed_windows()
+                self.assertEqual([t["path"] for t in stack[-1]["tabs"]],
+                                 [os.path.abspath(a)])
+                # a window that closes properly pushes itself and drops out
+                w._destroy_all()
+                self._settle(100)
+                self.assertEqual(len(sidemark._load_closed_windows()), 2)
+                if os.path.exists(own):
+                    with open(own) as f:
+                        self.assertNotIn(os.path.abspath(a), f.read())
+
+            self._run_in_window(body)
+
+    def test_a_closed_text_tab_can_be_reopened(self):
+        """Both modes: a text-first tab has no _path, its file is the .md."""
+        with tempfile.TemporaryDirectory() as d, \
+                mock.patch.dict(os.environ, {"XDG_STATE_HOME": d}):
+            def body(win):
+                a = os.path.join(d, "a.md")
+                with open(a, "w") as f:
+                    f.write("x\n")
+                win._do_open_file(a)
+                self._settle(100)
+                win._closed_tabs.clear()
+                win._remember_closed(win._active_session)
+                self.assertEqual(win._closed_tabs, [a])
+
+            self._run_in_window(body)
+
     def test_a_restored_window_skips_files_already_open(self):
         """Two views of one file lose writing at the next save, so a tab
         whose file is open elsewhere is dropped from the restore — and a
@@ -22715,6 +22776,52 @@ class TestTextPageLasso(unittest.TestCase):
                     self.assertAlmostEqual(ax, bx_, delta=2.0)
                     self.assertAlmostEqual(ay, by, delta=2.0)
                 self.assertIs(st["mark"], before_mark)
+
+            self._run_in_window(body)
+
+    def test_a_text_replacement_leaves_undo_no_deleted_anchor(self):
+        """A lasso move keeps both of its marks on the undo stack; a wholesale
+        text replacement (`_set_buffer_text`, a page load) must re-anchor the
+        stroke WITHOUT deleting any of them. A redo that hands a stroke a
+        deleted mark segfaults the app at its next draw (2026-11-28) — so the
+        check is on the marks, before anything draws from them."""
+        with tempfile.TemporaryDirectory() as d:
+            def body(win):
+                self._open_md(win, d)
+                tp = self._draw_stroke(
+                    win, [(300.0, 100.0 + i * 3) for i in range(5)])
+                st = tp.strokes[0]
+                pts = tp._stroke_overlay_pts(st)
+                self._lasso_around(win, tp, self._bbox(pts))
+                bx = self._bbox(pts)
+                cx, cy = (bx[0] + bx[2]) / 2, (bx[1] + bx[3]) / 2
+                g = self._gesture(cx, cy)
+                tp._on_press_begin(g, cx, cy)
+                tp._on_press_update(g, 40.0, 60.0)
+                tp._on_press_end(g, 40.0, 60.0)
+                moved = tp._stroke_overlay_pts(st)
+
+                def alive(when):
+                    # a deleted anchor must FAIL, not segfault the whole suite
+                    # at the next redraw: take the stroke out before failing
+                    if st["mark"].get_deleted():
+                        tp.strokes.clear()
+                        self.fail(f"stroke anchored to a deleted mark {when}")
+                buf = tp.view.get_buffer()
+                win._set_buffer_text(buf, tp.view.get_source_text())
+                alive("after the text replacement")
+                self._settle(100)   # set_text drops the layout: let it redo
+                # carried across: it is still where the move left it
+                for (ax, ay), (bx_, by) in zip(tp._stroke_overlay_pts(st),
+                                               moved):
+                    self.assertAlmostEqual(ax, bx_, delta=2.0)
+                    self.assertAlmostEqual(ay, by, delta=2.0)
+                tp.undo_ink()
+                alive("after undo")
+                tp._stroke_overlay_pts(st)
+                tp.redo_ink()
+                alive("after redo")
+                tp._stroke_overlay_pts(st)
 
             self._run_in_window(body)
 

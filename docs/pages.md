@@ -468,7 +468,14 @@
   same code as Ctrl+R's restore). A popped entry leaves the stack, so the next
   new window's Ctrl+Shift+T gets the one before; files already open anywhere
   are dropped from it (`_documents_open_elsewhere`). Ctrl+R calls `destroy()`,
-  not `_destroy_all`, so a reload never pushes. The launch's blank is
+  not `_destroy_all`, so a reload never pushes. A window that never closes
+  (a crash, an OOM kill) never reaches `_destroy_all`, so each process also
+  keeps `live/<pid>.json` — its windows' `session_state()`, rewritten on the
+  autosave tick and on every open/close (`_record_live_soon`), dropped in the
+  window's `destroy()` and wholly at a clean exit. `do_startup` moves a file
+  whose process is no longer a running Sidemark onto the closed stack
+  (`_adopt_crashed_windows`); reopening its documents offers their autosave.
+  The launch's blank is
   **reusable** (`_session_is_reusable`): a file opened or restored over it
   takes its tab instead of leaving it as litter.
 - **The scratchpad's only way in is the recents list**, so

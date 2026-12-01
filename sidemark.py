@@ -138,6 +138,117 @@ def _pop_closed_window(open_now=()):
     return found
 
 
+# The windows this PROCESS has open, kept on disk as they change, because a
+# window that never gets to close — a segfault, an OOM kill, a power cut —
+# never reaches `_destroy_all` and so never pushes itself above. One file per
+# pid (`live/<pid>.json`); a clean exit removes it, so a file whose process is
+# gone is exactly what a crash leaves, and the next launch moves its windows
+# onto the closed stack (`_adopt_crashed_windows`). Its documents' unsaved
+# work is the autosave's job: reopening one offers the snapshot.
+# ceiling: a NEW Sidemark that inherits a crashed one's pid (a reboot) writes
+# over its file before adopting it; key the file by boot id too if that bites.
+_live_windows = {}       # id(window) → that window's last session_state()
+_live_written = None     # the JSON last written, so a quiet tick writes nothing
+
+
+def _live_windows_path(pid=None):
+    return os.path.join(os.environ.get("XDG_STATE_HOME",
+                                       os.path.expanduser("~/.local/state")),
+                        "sidemark", "live", f"{pid or os.getpid()}.json")
+
+
+def _note_live_window(win, state):
+    """Record `win`'s tabs as they are now (None: it is gone) and rewrite this
+    process's file. Never raises — bookkeeping must not break the window."""
+    global _live_written
+    if state is not None and state.get("tabs"):
+        _live_windows[id(win)] = state
+    else:
+        _live_windows.pop(id(win), None)
+    path = _live_windows_path()
+    try:
+        if not _live_windows:
+            if _live_written is not None:
+                with contextlib.suppress(FileNotFoundError):
+                    os.remove(path)
+            _live_written = None
+            return
+        blob = json.dumps(list(_live_windows.values()))
+        if blob == _live_written:
+            return
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(blob)
+        os.replace(tmp, path)
+        _live_written = blob
+    except OSError:
+        logger.warning("could not record the open windows", exc_info=True)
+
+
+def _drop_live_windows():
+    """A clean exit: nothing of this process is left to recover."""
+    with contextlib.suppress(OSError):
+        os.remove(_live_windows_path())
+
+
+atexit.register(_drop_live_windows)
+
+
+def _sidemark_running(pid):
+    """Is `pid` a live Sidemark? /proc's command line tells a reused pid from
+    the original; without /proc, any live process counts (the safe answer:
+    a window wrongly kept back beats one restored while still open)."""
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            return b"sidemark" in f.read()
+    except FileNotFoundError:
+        return False
+    except OSError:
+        pass
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True
+    return True
+
+
+def _adopt_crashed_windows():
+    """Move every window a dead Sidemark left open onto the closed stack, so
+    Ctrl+Shift+T brings it back as if it had been closed. Returns how many."""
+    d = os.path.dirname(_live_windows_path())
+    try:
+        names = os.listdir(d)
+    except OSError:
+        return 0
+    n = 0
+    for name in sorted(names):
+        stem, ext = os.path.splitext(name)
+        if ext != ".json" or not stem.isdigit():
+            continue
+        pid = int(stem)
+        if pid == os.getpid() or _sidemark_running(pid):
+            continue
+        path = os.path.join(d, name)
+        try:
+            with open(path, encoding="utf-8") as f:
+                states = json.load(f)
+        except (OSError, ValueError):
+            states = []
+        for state in (states if isinstance(states, list) else ()):
+            if isinstance(state, dict) and state.get("tabs"):
+                _push_closed_window(state)
+                n += 1
+        with contextlib.suppress(OSError):
+            os.remove(path)
+    if n:
+        logger.info("a crashed session left %d window(s) open; "
+                    "Ctrl+Shift+T brings them back", n)
+    return n
+
+
 def _write_recent(items):
     os.makedirs(os.path.dirname(RECENT_PATH), exist_ok=True)
     tmp = RECENT_PATH + ".tmp"
@@ -25550,6 +25661,11 @@ class TextPageView(Gtk.Overlay):
                 "images": images}
 
     def _anchor_from_record(self, rec, hashes):
+        """A new mark where `_iter_from_record` puts a saved object."""
+        return self.view.get_buffer().create_mark(
+            None, self._iter_from_record(rec, hashes), True)
+
+    def _iter_from_record(self, rec, hashes):
         """Re-attach a saved object to its paragraph: the remembered line if its
         text still hashes the same, else the nearest line that does, else the
         old line number clamped. ONE rule for strokes and images — they are the
@@ -25568,7 +25684,7 @@ class TextPageView(Gtk.Overlay):
             ls = buf.get_end_iter()
         it = ls.copy()
         it.forward_chars(min(int(rec.get("ch", 0)), it.get_chars_in_line()))
-        return buf.create_mark(None, it, True)
+        return it
 
     @staticmethod
     def line_map(old_lines, new_lines):
@@ -25623,12 +25739,15 @@ class TextPageView(Gtk.Overlay):
         src_lines = self.view.get_source_text().split("\n")
         hashes = [self._line_hash(t) for t in src_lines]
         for obj, rec in zip(objs, records):
-            old = obj["mark"]
             mapped = (line_map or {}).get(rec.get("line"))
             if mapped is not None and 0 <= mapped < len(src_lines):
                 rec = dict(rec, line=mapped, hash=hashes[mapped])
-            obj["mark"] = self._anchor_from_record(rec, hashes)
-            buf.delete_mark(old)
+            # MOVE the object's own mark, never swap in a new one and delete
+            # the old: the ink undo stack's "anchor" entries hold this very
+            # mark (a lasso move keeps both of its marks for undo), and a
+            # redo that hands a stroke a DELETED mark is a segfault at the
+            # next draw — get_iter_location on the iter it yields.
+            buf.move_mark(obj["mark"], self._iter_from_record(rec, hashes))
         self._images_changed()
 
     def load_ink(self, data):
@@ -25997,6 +26116,9 @@ class PDFEditorWindow(Adw.ApplicationWindow):
         self._refresh_tool_bindings()
 
         GLib.timeout_add_seconds(60, self._autosave_tick)
+        # what a crash would lose: see _note_live_window; dropped in destroy()
+        self._live_gone = False
+        self._live_pending = False
         self._held_mods = (False, False, False)   # last seen (ctrl, shift, alt)
         # set by a tool press that bound a CHORD, consumed by the `clicked`
         # that follows it — the claim cannot swallow that click on its own
@@ -28667,7 +28789,8 @@ class PDFEditorWindow(Adw.ApplicationWindow):
         bring it back. Only files with a real path are reopenable (their notes
         are remembered per-PDF); untitled scratch tabs are skipped."""
         self._touch_recent(s)
-        path = getattr(s, "_path", None)
+        # a text-first tab's file is its .md: it has no _path (both modes)
+        path = getattr(s, "_path", None) or getattr(s, "_notes_path", None)
         if path and not getattr(s, "_is_untitled", False):
             self._closed_tabs.append(path)
             del self._closed_tabs[:-20]   # keep the stack bounded
@@ -28727,6 +28850,7 @@ class PDFEditorWindow(Adw.ApplicationWindow):
     def _on_page_detached(self, tab_view, page, _position):
         """A page was closed (or torn off into another window). Drop its session
         from this window and close the window once its last tab is gone."""
+        self._record_live_soon()
         s = getattr(page, "session", None)
         if s is not None and s in self._sessions:
             self._sessions.remove(s)
@@ -28748,6 +28872,7 @@ class PDFEditorWindow(Adw.ApplicationWindow):
         """Adopt a page torn off from another window. The per-document signals
         already route through s.win, so re-pointing it (plus repopulating the
         dynamically-built sidebar) hands the whole document to this window."""
+        self._record_live_soon()
         s = getattr(page, "session", None)
         if s is None or s in self._sessions:
             return   # our own append — already tracked
@@ -28979,7 +29104,35 @@ class PDFEditorWindow(Adw.ApplicationWindow):
                     self._write_text_autosave_for(s)
             except Exception:
                 logger.error("autosave failed:\n" + traceback.format_exc())
+        self._record_live()   # the page and view you are on drift between tabs
         return True   # keep the timer running
+
+    def _record_live(self):
+        """Write this window's tabs to the crash record (_note_live_window)."""
+        self._live_pending = False
+        if self._live_gone:
+            return False
+        try:
+            _note_live_window(self, self.session_state())
+        except Exception:                                  # noqa: BLE001
+            logger.exception("could not record the open window")
+        return False
+
+    def _record_live_soon(self):
+        """A tab came or went: record it once the open/close has settled (a
+        tab is attached before its file is loaded), coalescing a burst."""
+        if not getattr(self, "_live_pending", True) and not self._live_gone:
+            self._live_pending = True
+            GLib.timeout_add(500, self._record_live)
+
+    def destroy(self):
+        """Every way a window goes passes through here — _destroy_all once it
+        has pushed the window onto the closed stack, Ctrl+R once it has handed
+        the tabs to the new process — so here it leaves the crash record. (Not
+        the `destroy` SIGNAL: GTK withholds it while Python holds the window.)"""
+        self._live_gone = True
+        _note_live_window(self, None)
+        super().destroy()
 
     def _write_autosave_for(self, s):
         d = _autosave_dir_for(s._path)
@@ -33832,6 +33985,7 @@ class PDFEditorWindow(Adw.ApplicationWindow):
             self.canvas.go_to_page(page)
 
     def _remember_recent(self, path):
+        self._record_live_soon()   # every open and close passes through here
         path = os.path.abspath(path)
         # Unsaved temp blanks are noise in a recents list. The SCRATCHPAD is
         # not: it is a document you keep coming back to, and the recents list
@@ -38065,6 +38219,12 @@ class PDFEditorApp(Adw.Application):
 
     def do_startup(self):
         Adw.Application.do_startup(self)
+        # before any window of ours records itself: what a crashed run left
+        # open goes on the closed stack, where Ctrl+Shift+T looks
+        try:
+            _adopt_crashed_windows()
+        except Exception:                                  # noqa: BLE001
+            logger.exception("could not adopt a crashed session's windows")
         # Ctrl+C from the launching terminal should stop the app cleanly rather
         # than surface a KeyboardInterrupt traceback through the GLib main loop.
         # GLibUnix.signal_add is the current API; fall back to the (deprecated)

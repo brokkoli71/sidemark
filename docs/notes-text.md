@@ -84,6 +84,11 @@
       reloading them: `load_ink` rebuilds the dicts and clears the ink undo
       stack, so routing this through it makes every Ctrl+Z after a page load
       do nothing.
+    - It MOVES each object's own mark (`move_mark`), never creates a new
+      one and deletes the old: the undo stack's lasso `("anchor", …)` entries
+      hold those very marks, and a redo onto a deleted mark segfaults at the
+      next draw (`get_iter_location`). Never `delete_mark` an anchor that an
+      undo entry may still hold.
     - It passes a **`line_map`** (a `difflib` block diff of the two texts), and
       that is not optional. Most ink sits on BLANK lines, which all hash alike,
       so the sidecar's "nearest line with the same hash" rule can only guess
