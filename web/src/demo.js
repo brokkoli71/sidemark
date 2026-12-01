@@ -110,7 +110,7 @@ const steps = [
   {
     id: "buttons",
     title: "Put a tool on a button",
-    body: "There is no “current tool”. Every mouse button holds one, and you say which: click any tool in the bar with your MIDDLE button — the highlighter, say.",
+    body: "Every mouse button holds a tool, and you say which: click any tool in the bar with your MIDDLE button — the highlighter, say.",
     hint: "Then use both at once: draw with the left button, highlight with the middle one, nothing to switch.",
     skipIf: () => !hasButtons(),
     skipNote: "This one needs a mouse with more than one button.",
