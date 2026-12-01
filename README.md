@@ -22,6 +22,7 @@ Sidemark was built for taking lecture notes. It works with two plain files and n
 - **Open PowerPoints directly — and present on them** — a `.pptx` converts to PDF automatically with each slide's **speaker notes imported into the notes sidebar**; presenter view (`F5`) mirrors the slide to a second screen and shows your ink live while you teach
 - **Anchor notes to the page** — the **Anchor** tool drops a numbered marker that links an exact spot on the PDF to the matching paragraph in your notes; callouts render the note right on the page with an arrow
 - **Rearrange pages by drag-and-drop** — reorder, import, and export pages from the thumbnail sidebar by dragging (drag pages out to a file manager to export, drop a PDF in to insert), inspired by Apple's Preview
+- **Pen, finger, mouse and keyboard at once, nothing to switch** — every input holds its own tool: draw with the pen, pan with a finger, erase with the right button, lasso with the middle one, and hold a modifier for more. Click a tool with whichever button or finger should get it
 - **GoodNotes-style lasso** — loop around existing ink to select it, then drag to move, recolour, or delete it as a single undo step
 
 ## Features

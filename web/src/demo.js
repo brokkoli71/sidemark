@@ -111,7 +111,7 @@ const steps = [
     id: "buttons",
     title: "Put a tool on a button",
     body: "Every mouse button holds a tool, and you say which: click any tool in the bar with your MIDDLE button — the highlighter, say.",
-    hint: "Then use both at once: draw with the left button, highlight with the middle one, nothing to switch.",
+    hint: "Then use both at once: draw with the left button, highlight with the middle one, nothing to switch. On a touchscreen your finger is a button too: tap a tool with it, and touch does that while the pen and mouse keep theirs.",
     skipIf: () => !hasButtons(),
     skipNote: "This one needs a mouse with more than one button.",
     // What the middle button held when the step OPENED, not a named tool: the
