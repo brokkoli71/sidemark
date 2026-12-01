@@ -249,6 +249,26 @@
     unallocated for that frame — scrolling, every frame, and the notes
     vanish.
 
+- **The current page paints from a BASE plus TILES (row 227).** The base
+  (`_page_surface` at `_surface_scale`) is the whole page at the zoom, capped
+  to `BASE_MAX_PX`; on a HEAVY page (its base took `HEAVY_BASE_MS`) it is held
+  across zoom steps rather than re-rendered. Where it is below the zoom,
+  `_pump_tiles` fills the view plus a margin with `TILE_PX` tiles, one
+  `TILE_SLICE_MS` slice per idle pass at `PRIORITY_LOW`, so input runs
+  between tiles. Both rasterise the page's kept display list
+  (`_content_dl`) — the content is interpreted ONCE per visit. What breaks
+  it:
+  - **`settle` renders only what the view lacks**; every other trigger of
+    `_rerender_now` means the content may have changed and drops the list,
+    the base and the tiles. A content edit must therefore go through a
+    non-settle render (or clear `_page_surface`), never through
+    `_schedule_rerender` alone, or the old content keeps painting.
+  - **`_render_scale` is the zoom the view is sharp at**, not
+    `_surface_scale` (the base's, which may be lower). The ink layer and its
+    signature are sized by `_render_scale`.
+  - **Tiles sit at the pixel box MuPDF rounded to** (`pix.x/pix.y`), not at
+    the rect asked for, which is what keeps neighbours seamless.
+
 - **Page backgrounds (rows 139 + 140)** — `draw_page_background` rules a blank
   page (plain/lines/squares/dots) into the page CONTENT at creation: a
   background you write on is one you hand in, so it must print and export.

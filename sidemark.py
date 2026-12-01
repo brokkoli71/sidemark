@@ -1357,10 +1357,26 @@ _loop_beat = 0.0
 _stall_last_report = 0.0
 
 
+_loop_max_late = 0.0       # worst heartbeat lateness since last taken, s
+
+
 def _loop_heartbeat():
-    global _loop_beat
-    _loop_beat = time.monotonic()
+    global _loop_beat, _loop_max_late
+    now = time.monotonic()
+    if _loop_beat:
+        _loop_max_late = max(_loop_max_late,
+                             now - _loop_beat - STALL_BEAT_MS / 1000.0)
+    _loop_beat = now
     return True
+
+
+def _take_loop_late():
+    """How late the main loop's heartbeat ran at worst since the last call
+    (seconds), and start counting again — the stall you FELT, which a gap
+    between two frames cannot tell apart from you pausing."""
+    global _loop_max_late
+    late, _loop_max_late = _loop_max_late, 0.0
+    return late
 
 
 def _main_thread_sample(main_id):
@@ -7346,7 +7362,7 @@ _ZERO_FREE_MAX = 512
 
 def _content_key(page):
     doc = page.parent
-    parts = [doc.name, page.xref]
+    parts = [id(doc), doc.name, page.xref]
     for xref in page.get_contents():
         kind, val = doc.xref_get_key(xref, "Length")
         if kind == "xref":
@@ -7369,7 +7385,8 @@ def _paintable_page(page):
             _ZERO_FREE_PAGES.clear()
         _ZERO_FREE_PAGES.add(free_key)
         return page
-    key = (page.parent.name, page.xref, hashlib.sha1(content).digest())
+    key = (id(page.parent), page.parent.name, page.xref,
+           hashlib.sha1(content).digest())
     shadow = _MASKED_PAGES.get(key)
     if shadow is None:
         shadow = fitz.open()
@@ -7386,7 +7403,57 @@ def _paintable_page(page):
     return page if shadow is None else shadow[0]
 
 
-def _page_pixmap(page, matrix, clip=None, *, ink=False, alpha=True):
+def _content_list(page):
+    """`page`'s CONTENT (no annotations) as a MuPDF display list: the page
+    interpreted once, then rasterised at any scale or clip without reading
+    its content stream again. Interpreting is the expensive half on a heavy
+    page — 0.3 s for a 22 MB poster, every render — so the canvas keeps the
+    list while the page's content stays the same (PDFCanvas._content_dl).
+    Built from _paintable_page, so zero-size text is masked."""
+    m = fitz.mupdf
+    dl = m.fz_new_display_list(m.fz_bound_page(page.this))
+    dev = m.fz_new_list_device(dl)
+    try:
+        m.fz_run_page_contents(_paintable_page(page).this, dev, m.FzMatrix(),
+                               m.FzCookie())
+        m.fz_close_device(dev)
+    finally:
+        dev = None
+    return dl
+
+
+def _rasterise(bounds, lists, matrix, clip=None, alpha=True, bgr=False):
+    """Draw several display lists, in order, into ONE pixmap — PyMuPDF's own
+    JM_pixmap_from_display_list, generalised from one list to many, so the
+    output is pixel-identical to DisplayList.get_pixmap. `bgr` renders in
+    cairo's byte order (B, G, R, A — ARGB32 on little-endian), which spares
+    the canvas a channel swap over every pixel."""
+    m = fitz.mupdf
+    matrix = fitz.JM_matrix_from_py(matrix)
+    rclip = fitz.JM_rect_from_py(clip)
+    rect = m.fz_transform_rect(m.fz_intersect_rect(bounds, rclip), matrix)
+    irect = m.fz_round_rect(rect)
+    cs = m.FzColorspace(m.fz_device_bgr() if bgr else m.fz_device_rgb())
+    pix = m.fz_new_pixmap_with_bbox(cs, irect, m.FzSeparations(), alpha)
+    if alpha:
+        m.fz_clear_pixmap(pix)
+    else:
+        m.fz_clear_pixmap_with_value(pix, 0xFF)
+    if m.fz_is_infinite_rect(rclip):
+        dev = m.fz_new_draw_device(matrix, pix)
+    else:
+        dev = m.fz_new_draw_device_with_bbox(matrix, pix, irect)
+    try:
+        for dl in lists:
+            m.fz_run_display_list(dl, dev, m.FzMatrix(), rclip, m.FzCookie())
+        m.fz_close_device(dev)
+    finally:
+        dev = None
+    return fitz.Pixmap("raw", pix)
+
+
+def _page_pixmap(page, matrix, clip=None, *, ink=False, alpha=True,
+                 content=None, bgr=False):
     """The page as the canvas shows it: its content and every annotation
     EXCEPT ink. Ink is drawn live from the canvas's own strokes, and the
     page's ink annotations are only as fresh as the last save, so painting
@@ -7397,32 +7464,35 @@ def _page_pixmap(page, matrix, clip=None, *, ink=False, alpha=True):
     too, for a picture of the page that has no live strokes over it (the
     thumbnails).
 
-    MuPDF has no "all annotations but one type" switch, so a page that has any
-    is run through a display list piece by piece; a page with none (the usual
-    case) takes the plain render. The CONTENT comes from _paintable_page, so
-    zero-size text is never painted giant."""
-    body = _paintable_page(page)
+    `content` is the page's _content_list when the caller keeps one; without
+    it the content is interpreted afresh. Annotations are always run fresh
+    (they are small, and a filled-in field changes them). A page with
+    neither a kept list nor annotations takes the plain render. The CONTENT
+    comes from _paintable_page either way, so zero-size text is never
+    painted giant."""
     has_other = page.first_widget is not None or any(
         ink or a.type[0] != fitz.PDF_ANNOT_INK for a in page.annots())
-    if not has_other:
-        return body.get_pixmap(matrix=matrix, alpha=alpha, annots=False,
-                               clip=clip)
+    if content is None and not has_other and not bgr:
+        return _paintable_page(page).get_pixmap(
+            matrix=matrix, alpha=alpha, annots=False, clip=clip)
     m = fitz.mupdf
     fz_page = page.this
-    dl = m.fz_new_display_list(m.fz_bound_page(fz_page))
-    dev = m.fz_new_list_device(dl)
-    ctm, cookie = m.FzMatrix(), m.FzCookie()
-    try:
-        m.fz_run_page_contents(body.this, dev, ctm, cookie)
-        for annot in page.annots():
-            if ink or annot.type[0] != fitz.PDF_ANNOT_INK:
-                m.pdf_run_annot(annot.this, dev, ctm, cookie)
-        m.fz_run_page_widgets(fz_page, dev, ctm, cookie)
-        m.fz_close_device(dev)
-    finally:
-        dev = None
-    return fitz.DisplayList(dl).get_pixmap(matrix=matrix, alpha=alpha,
-                                           clip=clip)
+    bounds = m.fz_bound_page(fz_page)
+    lists = [content if content is not None else _content_list(page)]
+    if has_other:
+        dl = m.fz_new_display_list(bounds)
+        dev = m.fz_new_list_device(dl)
+        ctm, cookie = m.FzMatrix(), m.FzCookie()
+        try:
+            for annot in page.annots():
+                if ink or annot.type[0] != fitz.PDF_ANNOT_INK:
+                    m.pdf_run_annot(annot.this, dev, ctm, cookie)
+            m.fz_run_page_widgets(fz_page, dev, ctm, cookie)
+            m.fz_close_device(dev)
+        finally:
+            dev = None
+        lists.append(dl)
+    return _rasterise(bounds, lists, matrix, clip, alpha, bgr)
 
 
 # the faces a field's /DA font is previewed in while you type. FIRST the URW
@@ -7858,29 +7928,33 @@ class RenderTrace:
     each page render cost — the evidence for deciding what is worth
     rendering ahead while you read. Two kinds of line:
 
-      perf: zoom 1.42s steps=31 frames=40 max_gap=380ms draw_max=22ms
-            scale 1.10→2.40 page 1 idle_before=48.2s
+      perf: zoom 1.42s steps=31 frames=40 stall=380ms draw_max=22ms
+            scale 1.10→2.40 page 1 idle_before=48.2s [poster.pdf]
       perf: render 412ms trigger=settle page 1 scale 2.40 2246x1591px
+            [poster.pdf]
 
     Interactions are read off the FRAMES (`frame`, from the canvas draw): a
     changed page is a flip, a changed scale a zoom, a moved offset a pan. So
     every route — pinch, Ctrl+scroll, keys, the scrollbar, MCP — is seen
     without a hook in each handler, and a new route cannot be forgotten.
     Consecutive frames of one kind make one BURST, logged once it ends
-    (`flush`, which the canvas arms BURST_GAP_S out). `max_gap` is the
-    longest wait between two frames inside it: what a stall looks like from
-    your seat.
+    (`flush`, which the canvas arms BURST_GAP_S out). `stall` is how late
+    the main loop's heartbeat ran at worst during it (_take_loop_late) — a
+    blocked loop, not you pausing mid-scroll, which a gap between frames
+    could not tell apart. It reads 0 without the watchdog's heartbeat.
 
     Plain logic with an injectable clock and sink, so it is testable without
     a window."""
 
     BURST_GAP_S = 0.6
 
-    def __init__(self, sink=None, clock=time.monotonic):
+    def __init__(self, sink=None, clock=time.monotonic, late=None,
+                 label=None):
         self._sink = sink or (lambda line: logger.info(line))
         self._clock = clock
+        self._late = late or _take_loop_late
+        self._label = label or (lambda: "")
         self._view = None          # (page, scale, ox, oy) of the last frame
-        self._last_frame = None
         self._burst = None
         self._last_activity = None
 
@@ -7900,9 +7974,10 @@ class RenderTrace:
             self.flush(now)
             b = None
         if kind and b is None:
+            self._late()               # count stalls from here
             b = self._burst = {
                 "kind": kind, "start": now, "last": now, "steps": 0,
-                "frames": 0, "max_gap": 0.0, "draw_max": 0.0,
+                "frames": 0, "draw_max": 0.0, "doc": self._label(),
                 "from": old, "to": view,
                 "idle": (None if self._last_activity is None
                          else now - self._last_activity)}
@@ -7911,11 +7986,8 @@ class RenderTrace:
                 b["steps"] += 1
                 b["last"] = now
                 b["to"] = view
-            if b["frames"] and self._last_frame is not None:
-                b["max_gap"] = max(b["max_gap"], now - self._last_frame)
             b["frames"] += 1
             b["draw_max"] = max(b["draw_max"], draw_ms)
-        self._last_frame = now
         return self._burst is not None
 
     def flush(self, now=None):
@@ -7935,16 +8007,22 @@ class RenderTrace:
         where = ("%d→%d" % (a[0] + 1, z[0] + 1) if b["kind"] == "flip"
                  else "scale %.2f→%.2f page %d" % (a[1], z[1], z[0] + 1)
                  if b["kind"] == "zoom" else "page %d" % (z[0] + 1))
-        self._sink("perf: %s %.2fs steps=%d frames=%d max_gap=%.0fms "
-                   "draw_max=%.0fms %s idle_before=%s" % (
+        self._sink("perf: %s %.2fs steps=%d frames=%d stall=%.0fms "
+                   "draw_max=%.0fms %s idle_before=%s [%s]" % (
                        b["kind"], b["last"] - b["start"], b["steps"],
-                       b["frames"], b["max_gap"] * 1000, b["draw_max"],
-                       where, idle))
+                       b["frames"], self._late() * 1000, b["draw_max"],
+                       where, idle, b["doc"]))
         return False
 
-    def render(self, ms, trigger, page, scale, size):
+    def tiles(self, n, total_ms, max_ms, trigger, page, scale, doc=""):
+        self._sink("perf: tiles %d in %.0fms max=%.0fms trigger=%s page %d "
+                   "scale %.2f [%s]" % (n, total_ms, max_ms, trigger, page + 1,
+                                        scale, doc))
+
+    def render(self, ms, trigger, page, scale, size, doc=""):
         self._sink("perf: render %.0fms trigger=%s page %d scale %.2f %dx%dpx"
-                   % (ms, trigger, page + 1, scale, size[0], size[1]))
+                   " [%s]" % (ms, trigger, page + 1, scale, size[0], size[1],
+                              doc))
 
 
 class PDFCanvas(Gtk.DrawingArea):
@@ -8187,14 +8265,37 @@ class PDFCanvas(Gtk.DrawingArea):
         self.connect("resize", self._on_resize)
 
         # cached page surface
-        self._page_surface = None      # cairo.ImageSurface rendered at _surface_scale
+        # The current page is painted from the BASE and, over it, TILES
+        # (row 227). The base is the whole page at _surface_scale: the zoom,
+        # capped to BASE_MAX_PX so a deep zoom never rasterises a 300 MB page,
+        # and on a HEAVY page (its base took HEAVY_BASE_MS) held where it was
+        # first rendered instead of re-rendered on every zoom step. Wherever
+        # the base is below the zoom, TILE_PX tiles at the exact zoom fill the
+        # view plus a margin, rendered one at a time at idle priority
+        # (_pump_tiles) — so the loop answers input between tiles and the
+        # worst freeze is one tile, not a page. Older tiles are painted
+        # stretched until replaced: the view sharpens, it never goes blank.
+        # _render_scale is the zoom the view is sharp at; the ink layer is
+        # sized by it.
+        self._page_surface = None      # the base: cairo.ImageSurface
+        self._surface_scale = 0.0      # the base's scale
+        self._render_scale = 0.0       # the full zoom the view is sharp at
+        self._base_ms = 0.0            # what the base cost (HEAVY_BASE_MS)
+        self._tiles = {}               # (scale, tx, ty) -> (surface, x, y)
+        self._tile_pump_id = None
+        self._tile_stats = None        # [n, total ms, max ms, trigger]
+        # the current page's content as a MuPDF display list (_content_list),
+        # kept while its content is unchanged: a zoom then re-rasterises it
+        # without interpreting the page again. Dropped by every render that
+        # is not a plain view change (see _rerender_now).
+        self._content_dl = None
         # committed ink, cached the same way and for the same reason (row 147)
         self._ink_surface = None
         self._ink_sig = None
         self._ink_rev = 0
-        self._surface_scale = 0.0
         self._rerender_id = None       # GLib timeout handle
-        self._trace = RenderTrace()    # the perf: lines in the session log
+        # the perf: lines in the session log
+        self._trace = RenderTrace(label=lambda: self._doc_label())
         self._trace_flush_id = None
         self._needs_fit = False        # refit on first draw after load (canvas may not be allocated yet)
 
@@ -8533,6 +8634,9 @@ class PDFCanvas(Gtk.DrawingArea):
         self.page_height = self.page.rect.height
         self._page_surface = None
         self._surface_scale = 0.0
+        self._base_ms = 0.0
+        self._drop_tiles()
+        self._content_dl = None       # it was the old page's content
         self._stack_surface = None    # the next page changed too
         self._scroll_past = 0.0
         if self._rerender_id is not None:
@@ -8862,35 +8966,273 @@ class PDFCanvas(Gtk.DrawingArea):
             self.offset_y = height / 2 - cy_pdf * self.scale
         self.queue_draw()
 
-    def _page_to_surface(self, page, logical_scale, clip=None, device=None):
+    def _page_to_surface(self, page, logical_scale, clip=None, device=None,
+                         content=None):
         """Render a fitz page (or the `clip` rect of it) to a cairo surface at
         logical_scale × the widget's device scale factor (or `device`, the
-        exact device pixels per logical one, fractional scaling included)."""
+        exact device pixels per logical one, fractional scaling included).
+        `content` is the page's kept _content_list, if there is one.
+
+        MuPDF renders straight into cairo's byte order (`bgr`), so the only
+        pass over the pixels is one copy into a buffer cairo can own — an
+        R/B swap over every pixel used to cost as much as a light page's
+        whole render."""
         sf = device or self.get_scale_factor()
         device_scale = logical_scale * sf
         pix = _page_pixmap(page, fitz.Matrix(device_scale, device_scale),
-                           clip=clip)
-        w, h = pix.width, pix.height
-        # fitz RGBA → cairo ARGB32 (BGRA in memory on little-endian): swap R and B channels
-        arr = np.frombuffer(pix.samples, dtype=np.uint8).reshape(h, w, 4).copy()
-        arr[:, :, [0, 2]] = arr[:, :, [2, 0]]
-        surf = cairo.ImageSurface.create_for_data(arr, cairo.FORMAT_ARGB32, w, h)
+                           clip=clip, content=content, bgr=True)
+        buf = bytearray(pix.samples_mv)
+        surf = cairo.ImageSurface.create_for_data(
+            buf, cairo.FORMAT_ARGB32, pix.width, pix.height, pix.stride)
         surf.set_device_scale(sf, sf)
         return surf
 
+    # the base render's pixel budget, in DEVICE pixels (~32 MB): an A4 page
+    # stays one render up to about 2× on a 2× display, which covers ordinary
+    # reading; a deeper zoom, or a poster-sized page, is filled in by tiles
+    BASE_MAX_PX = 8_000_000
+    # a base render slower than this marks the page HEAVY: its base is held
+    # rather than re-rendered at every zoom (a 22 MB poster: 0.4-0.6 s each)
+    HEAVY_BASE_MS = 150.0
+    # tile edge in device pixels: 5-60 ms each on that poster, so the worst
+    # the loop waits between two input events is one tile
+    TILE_PX = 512
+    # tiles beyond the view, as a fraction of it per side: a short pan stays
+    # sharp
+    TILE_MARGIN = 0.25
+    # a fill renders tiles until this much of one loop pass is spent, then
+    # lets input and drawing in
+    TILE_SLICE_MS = 12.0
+    TILE_KEEP = 96                    # ~96 MB of tiles at most
+
+    def _zoom_scale(self):
+        """The scale renders are made at: the zoom, within what is worth
+        rasterising (below 0.5 the page is a thumbnail; above 4× resampling
+        is invisible next to the cost)."""
+        return min(max(self.scale, 0.5), 4.0)
+
+    def _base_scale(self, page_w, page_h):
+        """A whole-page render's scale for a page this size: the zoom,
+        capped to BASE_MAX_PX. Shared by the current page and the strip's
+        other pages, so a page handed between them is never re-rendered."""
+        sf = self.get_scale_factor()
+        cap = math.sqrt(self.BASE_MAX_PX / max(1.0, page_w * page_h * sf * sf))
+        return min(self._zoom_scale(), cap)
+
+    def _current_base_scale(self):
+        """_base_scale for the current page — except that a HEAVY page keeps
+        the base it has while the zoom is within 2× below it or anywhere
+        above it (tiles make it sharp); re-rendering it would freeze the loop
+        for as long as the base took."""
+        want = self._base_scale(self.page_width, self.page_height)
+        have = self._surface_scale
+        if (self._page_surface is not None and self._base_ms > self.HEAVY_BASE_MS
+                and have / 2 <= self._zoom_scale()):
+            return have
+        return want
+
+    def _visible_page_rect(self):
+        """The part of the current page in view, in PDF points — None when
+        the canvas has no size yet or the page is out of view."""
+        w, h = self.get_width(), self.get_height()
+        if w <= 0 or h <= 0 or not self.scale:
+            return None
+        x0, y0 = self._screen_to_pdf(0, 0)
+        x1, y1 = self._screen_to_pdf(w, h)
+        r = fitz.Rect(x0, y0, x1, y1) & fitz.Rect(0, 0, self.page_width,
+                                                   self.page_height)
+        return None if r.is_empty else r
+
+    def _wanted_tiles(self):
+        """The tiles the view needs at the current zoom, nearest its centre
+        first — [] when the base alone is sharp."""
+        zoom = self._zoom_scale()
+        if self._page_surface is None or self._surface_scale >= zoom:
+            return []
+        vis = self._visible_page_rect()
+        if vis is None:
+            return []
+        mx, my = vis.width * self.TILE_MARGIN, vis.height * self.TILE_MARGIN
+        area = fitz.Rect(vis.x0 - mx, vis.y0 - my, vis.x1 + mx, vis.y1 + my)
+        t = self.TILE_PX / (zoom * self.get_scale_factor())   # in points
+        cx, cy = (vis.x0 + vis.x1) / 2, (vis.y0 + vis.y1) / 2
+        tiles = [(zoom, tx, ty)
+                 for ty in range(max(0, int(area.y0 // t)),
+                                 int(min(area.y1, self.page_height) // t) + 1)
+                 for tx in range(max(0, int(area.x0 // t)),
+                                 int(min(area.x1, self.page_width) // t) + 1)]
+        tiles.sort(key=lambda k: ((k[1] + 0.5) * t - cx) ** 2
+                   + ((k[2] + 0.5) * t - cy) ** 2)
+        return tiles
+
+    def _view_needs_render(self):
+        """True if what is on hand does not cover the current view at its
+        zoom: no base, a base at the wrong scale, or tiles missing."""
+        if self._page_surface is None:
+            return True
+        if (self._render_scale != self._zoom_scale()
+                or self._surface_scale != self._current_base_scale()):
+            return True
+        return any(k not in self._tiles for k in self._wanted_tiles())
+
     def _rerender_now(self, trigger="direct"):
+        """Bring the page's renders up to date with the view.
+
+        `settle` (the timer after a zoom, pan or resize) is a VIEW change:
+        it renders only what the new view lacks, so a zoom that ends where it
+        started — or past the 4× cap — renders nothing at all. Any other
+        trigger means the content may have changed (a flip, a filled-in
+        field, a pasted image baked in): the kept display list, the base and
+        every tile are dropped and made again. The base renders here; tiles
+        are left to _pump_tiles."""
         if not self.page:
             return
-        logical_scale = min(max(self.scale, 0.5), 4.0)
+        if trigger != "settle":
+            self._content_dl = None
+            self._page_surface = None
+            self._drop_tiles()
+        elif not self._view_needs_render():
+            return
+        if self._content_dl is None:
+            self._content_dl = _content_list(self.page)
+        zoom = self._zoom_scale()
+        base = self._current_base_scale()
+        if self._page_surface is None or self._surface_scale != base:
+            t0 = time.perf_counter()
+            surf = self._timed_render(trigger, base, None)
+            self._base_ms = (time.perf_counter() - t0) * 1000
+            self._page_surface, self._surface_scale = surf, base
+        if self._render_scale != zoom:
+            self._ink_surface = None      # it was rendered at the old scale
+        self._render_scale = zoom
+        self._start_tiles(trigger)
+
+    def _drop_tiles(self):
+        self._tiles = {}
+        if self._tile_pump_id is not None:
+            GLib.source_remove(self._tile_pump_id)
+            self._tile_pump_id = None
+        self._tile_stats = None
+
+    def _start_tiles(self, trigger):
+        if self._tile_pump_id is None and any(
+                k not in self._tiles for k in self._wanted_tiles()):
+            self._tile_stats = [0, 0.0, 0.0, trigger]
+            self._tile_pump_id = GLib.idle_add(self._pump_tiles,
+                                               priority=GLib.PRIORITY_LOW)
+
+    def _render_tile(self, key):
+        """One tile: (surface, x, y), x/y where it sits in the page drawn at
+        its scale, in logical px — from the rounded pixel box MuPDF chose, so
+        neighbouring tiles meet without a seam."""
+        scale, tx, ty = key
+        sf = self.get_scale_factor()
+        t = self.TILE_PX / (scale * sf)
+        rect = fitz.Rect(tx * t, ty * t, (tx + 1) * t, (ty + 1) * t) \
+            & fitz.Rect(0, 0, self.page_width, self.page_height)
+        if rect.is_empty:
+            return None
+        pix = _page_pixmap(self.page, fitz.Matrix(scale * sf, scale * sf),
+                           clip=rect, content=self._content_dl, bgr=True)
+        buf = bytearray(pix.samples_mv)
+        surf = cairo.ImageSurface.create_for_data(
+            buf, cairo.FORMAT_ARGB32, pix.width, pix.height, pix.stride)
+        surf.set_device_scale(sf, sf)
+        return surf, pix.x / sf, pix.y / sf
+
+    def _pump_tiles(self):
+        """Idle: render missing tiles, nearest the view's centre first, for
+        TILE_SLICE_MS at most (always one), then let input in. Logged once,
+        as one perf: line, when the view is complete."""
+        if self.page is None or self._content_dl is None:
+            self._tile_pump_id = None
+            return False
+        missing = [k for k in self._wanted_tiles() if k not in self._tiles]
+        stats = self._tile_stats or [0, 0.0, 0.0, "pan"]
+        t_start = time.perf_counter()
+        while missing:
+            key = missing.pop(0)
+            t0 = time.perf_counter()
+            try:
+                tile = self._render_tile(key)
+            except Exception:
+                logger.error("tile render failed:\n" + traceback.format_exc())
+                tile = None
+            ms = (time.perf_counter() - t0) * 1000
+            self._tiles[key] = tile
+            stats[0] += 1
+            stats[1] += ms
+            stats[2] = max(stats[2], ms)
+            if (time.perf_counter() - t_start) * 1000 >= self.TILE_SLICE_MS:
+                break
+        self._evict_tiles()
+        self.queue_draw()
+        if missing:
+            self._tile_stats = stats
+            return True
+        self._tile_pump_id = None
+        self._tile_stats = None
+        if stats[0]:
+            self._trace.tiles(stats[0], stats[1], stats[2], stats[3],
+                              self.current_page_idx, self._render_scale,
+                              self._doc_label())
+        return False
+
+    def _evict_tiles(self):
+        """Keep TILE_KEEP tiles: other zooms' first, then the farthest."""
+        extra = len(self._tiles) - self.TILE_KEEP
+        if extra <= 0:
+            return
+        zoom = self._zoom_scale()
+        vis = self._visible_page_rect() or fitz.Rect(0, 0, 1, 1)
+        cx, cy = (vis.x0 + vis.x1) / 2, (vis.y0 + vis.y1) / 2
+
+        def far(k):
+            t = self.TILE_PX / (k[0] * self.get_scale_factor())
+            return (k[0] == zoom, -(((k[1] + 0.5) * t - cx) ** 2
+                                    + ((k[2] + 0.5) * t - cy) ** 2))
+        for k in sorted(self._tiles, key=far)[:extra]:
+            del self._tiles[k]
+
+    def _draw_tiles(self, ctx):
+        """Every kept tile over the base, other zooms' first (stretched),
+        the current zoom's last, so the sharpest wins where they overlap."""
+        if not self._tiles:
+            return
+        zoom = self._zoom_scale()
+        ctx.save()
+        ctx.translate(self.offset_x, self.offset_y)
+        ctx.rectangle(0, 0, self.page_width * self.scale,
+                      self.page_height * self.scale)
+        ctx.clip()
+        for key in sorted(self._tiles, key=lambda k: (k[0] == zoom, k[0])):
+            tile = self._tiles[key]
+            if tile is None:
+                continue
+            surf, x, y = tile
+            ctx.save()
+            ctx.scale(self.scale / key[0], self.scale / key[0])
+            ctx.set_source_surface(surf, x, y)
+            ctx.get_source().set_filter(cairo.Filter.BILINEAR)
+            ctx.paint()
+            ctx.restore()
+        ctx.restore()
+
+    def _timed_render(self, trigger, scale, clip):
+        """One whole-page render (the base) of the current page, logged to
+        the RenderTrace."""
         t0 = time.perf_counter()
-        self._page_surface = surf = self._page_to_surface(self.page,
-                                                          logical_scale)
+        surf = self._page_to_surface(self.page, scale, clip=clip,
+                                     content=self._content_dl)
         if surf is not None:           # tracing never fails a render
             self._trace.render((time.perf_counter() - t0) * 1000, trigger,
-                               self.current_page_idx, logical_scale,
-                               (surf.get_width(), surf.get_height()))
-        self._surface_scale = logical_scale
-        self._ink_surface = None      # it was rendered at the old scale
+                               self.current_page_idx, scale,
+                               (surf.get_width(), surf.get_height()),
+                               self._doc_label())
+        return surf
+
+    def _doc_label(self):
+        return os.path.basename(getattr(self.document, "name", "") or "")
 
     # how many points of a stroke the ink cache fingerprints. Enough to notice
     # any edit that moves geometry — a control-point drag on an interior
@@ -8915,7 +9257,7 @@ class PDFCanvas(Gtk.DrawingArea):
         more stroke on the end — can be spotted as a PREFIX and painted onto
         the layer that is already there.
         """
-        return ((self.current_page_idx, self._surface_scale, self._ink_rev),
+        return ((self.current_page_idx, self._render_scale, self._ink_rev),
                 tuple((id(s), len(s["pts"]), s.get("color"), s.get("width"),
                        s.get("opacity"),
                        tuple(s["pts"][i * (len(s["pts"]) - 1)
@@ -8959,15 +9301,18 @@ class PDFCanvas(Gtk.DrawingArea):
             todo = self.strokes[len(old_strokes):]
         else:
             sf = self.get_scale_factor()
-            w = max(1, int(self.page_width * self._surface_scale * sf))
-            h = max(1, int(self.page_height * self._surface_scale * sf))
+            # ceiling: the ink layer is the WHOLE page at the full zoom (335
+            # MB for a poster at 4×) — tile it like the page's detail render
+            # if a heavy page with ink ever stalls here
+            w = max(1, int(self.page_width * self._render_scale * sf))
+            h = max(1, int(self.page_height * self._render_scale * sf))
             surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, w, h)
             surf.set_device_scale(sf, sf)
             todo = self.strokes
         ctx = cairo.Context(surf)
         ctx.set_line_cap(cairo.LINE_CAP_ROUND)
         ctx.set_line_join(cairo.LINE_JOIN_ROUND)
-        ctx.scale(self._surface_scale, self._surface_scale)
+        ctx.scale(self._render_scale, self._render_scale)
         for stroke in todo:
             r, g, b = stroke["color"]
             ctx.set_source_rgba(r, g, b, stroke.get("opacity", 1.0))
@@ -9140,6 +9485,14 @@ class PDFCanvas(Gtk.DrawingArea):
 
         if self._page_surface is None:
             self._rerender_now("draw")
+        elif self._rerender_id is None and self._view_needs_render():
+            # panned past the tiles, or a zoom the timer has not reached:
+            # tiles at an unchanged zoom start now, anything else settles
+            if (self._render_scale == self._zoom_scale()
+                    and self._surface_scale == self._current_base_scale()):
+                self._start_tiles("pan")
+            else:
+                self._schedule_rerender()
 
         ctx.save()
         ctx.translate(self.offset_x, self.offset_y)
@@ -9149,6 +9502,7 @@ class PDFCanvas(Gtk.DrawingArea):
         ctx.get_source().set_filter(cairo.Filter.BILINEAR)
         ctx.paint()
         ctx.restore()
+        self._draw_tiles(ctx)
 
         # Pasted images sit between the page and the ink: ink draws ON TOP of
         # images, the same contract the sheet keeps (row 118) — you annotate a
@@ -9164,7 +9518,7 @@ class PDFCanvas(Gtk.DrawingArea):
             self._render_ink_layer(sig)
         ctx.save()
         ctx.translate(self.offset_x, self.offset_y)
-        blit_scale = self.scale / self._surface_scale
+        blit_scale = self.scale / self._render_scale
         ctx.scale(blit_scale, blit_scale)
         ctx.set_source_surface(self._ink_surface, 0, 0)
         ctx.get_source().set_filter(cairo.Filter.BILINEAR)
@@ -10290,6 +10644,8 @@ class PDFCanvas(Gtk.DrawingArea):
         if place is None:
             return
         if self._page_surface is not None:
+            # the BASE goes to the strip (its scale is the one the strip uses,
+            # _base_scale); a detail render is the current page's alone
             self._strip_cache[cur] = (self._surface_scale, self._page_surface)
         # a selection (one reaching several pages included, row 214) is the
         # reader's — handing the current role on must not drop it
@@ -10307,8 +10663,11 @@ class PDFCanvas(Gtk.DrawingArea):
         self._other_segments = sel
         self._sel_keep_lines = keep_lines
         cached = self._strip_cache.pop(i, None)
-        if cached is not None and cached[0] == min(max(self.scale, 0.5), 4.0):
+        if cached is not None and cached[0] == self._base_scale(
+                self.page_width, self.page_height):
             self._surface_scale, self._page_surface = cached
+            self._render_scale = self._zoom_scale()   # tiles start from
+            self._ink_surface = None                  # the next draw
         self.queue_draw()
 
     def _strip_follow(self):
@@ -10363,13 +10722,19 @@ class PDFCanvas(Gtk.DrawingArea):
         """Page `i` rendered at the current zoom, from the cache — or, when it
         is missing or stale and `budget` allows (one page per frame), rendered
         now. Returns (surface or None, its scale, used the budget?)."""
-        logical = min(max(self.scale, 0.5), 4.0)
+        page = self.document[i]
+        logical = self._base_scale(page.rect.width, page.rect.height)
         cached = self._strip_cache.get(i)
         if cached is not None and cached[0] == logical:
             return cached[1], cached[0], False
         if budget:
             try:
-                surf = self._page_to_surface(self.document[i], logical)
+                t0 = time.perf_counter()
+                surf = self._page_to_surface(page, logical)
+                self._trace.render((time.perf_counter() - t0) * 1000, "strip",
+                                   i, logical,
+                                   (surf.get_width(), surf.get_height()),
+                                   self._doc_label())
             except Exception:
                 logger.error("strip render:\n" + traceback.format_exc())
                 return None, logical, True

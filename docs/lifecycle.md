@@ -190,8 +190,11 @@
     counting `assertLogs` records — test the pieces instead.
   - **`perf:` lines measure reading (row 225).** `RenderTrace` turns the
     PDF canvas's frames into one line per zoom/pan/flip burst (with the idle
-    time before it and the worst gap between frames) and one per page render
-    (with its trigger: `settle` after a zoom, `draw` after a flip). It reads
+    time before it and `stall`, the worst heartbeat lateness during it —
+    `_take_loop_late`, so a pause of yours is not counted as a freeze), one
+    per whole-page render (trigger `settle` after a zoom, `draw` after a
+    flip, `strip` for continuous scroll's neighbours) and one per tile fill,
+    each tagged with the file name. It reads
     interactions off the FRAMES, not the handlers, so keep the canvas's draw
     func as `_traced_draw`; a draw func set straight to `_draw` silently ends
     the measurement. Text pages are not traced: they have no MuPDF render.

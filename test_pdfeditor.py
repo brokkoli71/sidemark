@@ -7922,17 +7922,28 @@ class TestRenderTrace(unittest.TestCase):
         idle = float(re.search(r"idle_before=([\d.]+)s", self.lines[2])[1])
         self.assertGreater(idle, 29)
 
-    def test_an_open_burst_keeps_its_timer_and_measures_the_worst_gap(self):
-        t = self._trace()
+    def test_an_open_burst_keeps_its_timer_and_reports_the_loop_stall(self):
+        late = [0.0]
+
+        def take():
+            v, late[0] = late[0], 0.0
+            return v
+        self.now = 100.0
+        self.lines = []
+        t = sidemark.RenderTrace(sink=self.lines.append,
+                                 clock=lambda: self.now, late=take,
+                                 label=lambda: "poster.pdf")
         t.frame(0, 1.0, 0, 0, 1.0)
+        late[0] = 9.0                           # before the burst: not counted
         self._frames(t, [(0, 1.0, 5, 0), (0, 1.0, 10, 0)])
-        self.now += 0.4                         # a stalled frame inside it
-        t.frame(0, 1.0, 15, 0, 1.0)
+        late[0] = 0.4                           # the loop blocked inside it
         self.assertTrue(t.flush(), "a live burst must keep the timer armed")
         self.now += 5
         self.assertFalse(t.flush())
-        gap = float(re.search(r"max_gap=(\d+)ms", self.lines[0])[1])
-        self.assertGreaterEqual(gap, 400)
+        stall = float(re.search(r"stall=(\d+)ms", self.lines[0])[1])
+        self.assertGreaterEqual(stall, 400)
+        self.assertLess(stall, 9000)
+        self.assertIn("[poster.pdf]", self.lines[0])
 
     def test_a_settling_render_is_logged_with_its_trigger(self):
         canvas = PDFCanvas()
@@ -7976,9 +7987,10 @@ class TestZeroSizeText(unittest.TestCase):
 
     @staticmethod
     def _painted(pix, rect):
+        data = pix.samples              # a fresh copy on EVERY access
         return sum(1 for y in range(int(rect.y0), int(rect.y1))
                    for x in range(int(rect.x0), int(rect.x1))
-                   if pix.samples[(y * pix.width + x) * pix.n + pix.n - 1])
+                   if data[(y * pix.width + x) * pix.n + pix.n - 1])
 
     def test_zero_size_text_paints_nothing_on_every_path(self):
         doc, page = self._doc([b"0", b"0.0"])
@@ -8067,7 +8079,7 @@ class TestRendering(unittest.TestCase):
         canvas.scale = 1.5
         canvas._page_surface = None
         canvas._rerender_now()
-        self.assertAlmostEqual(canvas._surface_scale, 1.5)
+        self.assertAlmostEqual(canvas._render_scale, 1.5)
 
     def test_load_page_clears_cache(self):
         canvas = self._canvas_with_pdf()
@@ -8080,10 +8092,158 @@ class TestRendering(unittest.TestCase):
         canvas = self._canvas_with_pdf()
         canvas.scale = 10.0  # above cap
         canvas._rerender_now()
-        self.assertAlmostEqual(canvas._surface_scale, 4.0)
+        self.assertAlmostEqual(canvas._render_scale, 4.0)
         canvas.scale = 0.1   # below floor
         canvas._rerender_now()
-        self.assertAlmostEqual(canvas._surface_scale, 0.5)
+        self.assertAlmostEqual(canvas._render_scale, 0.5)
+
+
+class TestBaseAndTiles(unittest.TestCase):
+    """A deep zoom renders the whole page only up to BASE_MAX_PX and fills
+    the view with tiles at the zoom, a slice at a time (row 227); a view
+    change renders only what is missing."""
+
+    def _canvas(self, size=(800, 600)):
+        canvas = PDFCanvas()
+        self._tmp = tempfile.NamedTemporaryFile(suffix=".pdf", delete=False)
+        self._tmp.close()
+        make_pdf(self._tmp.name)
+        canvas.load(self._tmp.name)
+        canvas.get_width = lambda: size[0]
+        canvas.get_height = lambda: size[1]
+        canvas.offset_x = canvas.offset_y = 0.0
+        return canvas
+
+    def tearDown(self):
+        os.unlink(self._tmp.name)
+
+    @staticmethod
+    def _fill(c):
+        """Run the tile pump to completion, as the idle loop would."""
+        for _ in range(500):
+            sid = c._tile_pump_id
+            if sid is None:
+                return
+            if not c._pump_tiles():         # done: retire the real idle
+                GLib.source_remove(sid)
+                return
+        raise AssertionError("the tile pump never finished")
+
+    def test_a_deep_zoom_caps_the_base_and_tiles_the_view(self):
+        c = self._canvas()
+        c.scale = 4.0
+        c._rerender_now()
+        base = c._page_surface
+        self.assertLessEqual(base.get_width() * base.get_height(),
+                             c.BASE_MAX_PX * 1.01)
+        self.assertLess(c._surface_scale, 4.0)
+        self.assertIsNotNone(c._tile_pump_id, "tiles were not started")
+        self._fill(c)
+        self.assertFalse(c._view_needs_render())
+        self.assertTrue(c._tiles)
+        self.assertTrue(all(k[0] == 4.0 for k in c._tiles))
+        # the tiles are sized by the VIEW, not the page
+        sf = c.get_scale_factor()
+        px = sum(t[0].get_width() * t[0].get_height()
+                 for t in c._tiles.values() if t)
+        self.assertLess(px, 800 * 600 * sf * sf * 4)
+
+    def test_one_pump_pass_is_a_slice_not_the_whole_view(self):
+        c = self._canvas()
+        c.scale = 4.0
+        c._rerender_now()
+        with mock.patch.object(c, "TILE_SLICE_MS", 0.0):
+            c._pump_tiles()
+        self.assertEqual(len(c._tiles), 1)
+        self.assertTrue(c._view_needs_render())
+        c._drop_tiles()                     # no idle left behind
+
+    def test_reading_zoom_is_one_render(self):
+        c = self._canvas()
+        c.scale = 1.0
+        c._rerender_now()
+        self.assertEqual(c._surface_scale, 1.0)
+        self.assertIsNone(c._tile_pump_id)
+        self.assertFalse(c._view_needs_render())
+
+    def test_a_settle_with_nothing_new_renders_nothing(self):
+        c = self._canvas()
+        c.scale = 4.0
+        c._rerender_now()
+        self._fill(c)
+        lines = []
+        c._trace = sidemark.RenderTrace(sink=lines.append)
+        c._rerender_now("settle")           # same view
+        c.scale = 6.0                       # past the 4× cap: same renders
+        c._rerender_now("settle")
+        self.assertEqual(lines, [])
+        self.assertIsNone(c._tile_pump_id)
+        c.offset_x -= 2000                  # panned off the tiles
+        self.assertTrue(c._view_needs_render())
+        c._rerender_now("settle")
+        self._fill(c)
+        self.assertEqual(len(lines), 1)
+        self.assertTrue(lines[0].startswith("perf: tiles "))
+        self.assertFalse(c._view_needs_render())
+
+    def test_a_heavy_page_keeps_its_base_across_zoom_steps(self):
+        c = self._canvas()
+        c.scale = 2.0
+        c._rerender_now()
+        c._base_ms = c.HEAVY_BASE_MS * 2
+        base = c._page_surface
+        for z in (3.0, 4.0, 1.2):
+            c.scale = z
+            c._rerender_now("settle")
+            self.assertIs(c._page_surface, base, z)
+        c.scale = 0.5                       # more than 2x below: re-rendered
+        c._rerender_now("settle")
+        self.assertIsNot(c._page_surface, base)
+
+    def test_a_content_change_is_never_served_from_kept_renders(self):
+        c = self._canvas()
+        c.scale = 4.0
+        c._rerender_now()
+        self._fill(c)
+        kept = c._content_dl
+        c.page.insert_text((50, 300), "NEW", fontsize=40)
+        c._rerender_now()                   # a direct render: content changed
+        self.assertIsNot(c._content_dl, kept)
+        self.assertEqual(c._tiles, {})
+
+    def test_tiles_land_where_the_base_has_the_same_content(self):
+        """Base and tiles must agree on WHERE things are, or text shows
+        doubled; and neighbouring tiles must meet without a seam."""
+        c = self._canvas((300, 300))
+        c.page.insert_text((60, 120), "MMMM", fontsize=30)
+        c.scale = 4.0
+        c.offset_x, c.offset_y = -150.0, -350.0
+        c._rerender_now()
+        self._fill(c)
+        sf = c.get_scale_factor()
+        w, h = int(300 * sf), int(300 * sf)
+
+        def paint(tiles):
+            surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, w, h)
+            surf.set_device_scale(sf, sf)
+            ctx = cairo.Context(surf)
+            if tiles:
+                c._draw_tiles(ctx)
+            else:
+                ctx.translate(c.offset_x, c.offset_y)
+                k = c.scale / c._surface_scale
+                ctx.scale(k, k)
+                ctx.set_source_surface(c._page_surface, 0, 0)
+                ctx.paint()
+            surf.flush()
+            data = surf.get_data()
+            return [data[i] for i in range(3, len(data), 4)]
+
+        sharp, soft = paint(True), paint(False)
+        ink = [i for i, a in enumerate(sharp) if a > 200]
+        self.assertTrue(ink)
+        hits = sum(1 for i in ink if soft[i] > 60)
+        self.assertGreater(hits / len(ink), 0.8)
 
 
 # ── theme loading ─────────────────────────────────────────────────────────────
@@ -26379,7 +26539,7 @@ class TestInkLayerCache(unittest.TestCase):
     def _canvas(self, n=3):
         c = PDFCanvas()
         c.page_width, c.page_height = 595.0, 842.0
-        c.scale = c._surface_scale = 1.0
+        c.scale = c._render_scale = 1.0
         c.all_strokes = {0: [{"pts": [(10.0 + i, 10.0), (20.0 + i, 30.0),
                                       (30.0 + i, 10.0)],
                               "color": (0, 0, 0.8), "width": 2.0}
@@ -26416,7 +26576,7 @@ class TestInkLayerCache(unittest.TestCase):
         # that moves an INTERIOR vertex and leaves both ends where they were
         changed("reshape", lambda c: c.strokes[0]["pts"].__setitem__(
             1, (99.0, 99.0)))
-        changed("zoom", lambda c: setattr(c, "_surface_scale", 2.0))
+        changed("zoom", lambda c: setattr(c, "_render_scale", 2.0))
         changed("page", lambda c: setattr(c, "current_page_idx", 1))
         changed("invalidate_ink", lambda c: c.invalidate_ink())
         self.assertEqual(len(before[1]), 3)      # the fixture is what we think
@@ -26455,7 +26615,8 @@ class TestInkLayerCache(unittest.TestCase):
         self.assertIsNotNone(c._ink_surface)   # nothing was re-rendered
         c._ink_surface = object()
         c.page, c.scale = mock.Mock(), 2.0
-        with mock.patch.object(c, "_page_to_surface", return_value=None):
+        with mock.patch.object(c, "_page_to_surface", return_value=None), \
+                mock.patch.object(sidemark, "_content_list"):
             c._rerender_now()
         self.assertIsNone(c._ink_surface)
 
