@@ -7831,6 +7831,69 @@ class TestEraser(unittest.TestCase):
 
 # ── cached rendering ─────────────────────────────────────────────────────────
 
+class TestRenderTrace(unittest.TestCase):
+    """The perf: lines that measure real reading sessions."""
+
+    def _trace(self):
+        self.now = 100.0
+        self.lines = []
+        return sidemark.RenderTrace(sink=self.lines.append,
+                                    clock=lambda: self.now)
+
+    def _frames(self, t, views, step=0.016):
+        for v in views:
+            t.frame(*v, draw_ms=1.0)
+            self.now += step
+
+    def test_bursts_split_by_kind_and_carry_the_idle_before(self):
+        t = self._trace()
+        t.frame(0, 1.0, 0, 0, 1.0)              # first frame: nothing yet
+        self.assertEqual(self.lines, [])
+        self._frames(t, [(0, 1.0 + i / 10, 0, 0) for i in range(1, 6)])
+        self._frames(t, [(0, 1.5, 10 * i, 0) for i in range(1, 4)])
+        self.assertEqual(len(self.lines), 1)    # the zoom closed by the pan
+        self.assertTrue(self.lines[0].startswith("perf: zoom "))
+        self.assertIn("steps=5", self.lines[0])
+        self.assertIn("idle_before=-", self.lines[0])
+        self.now += 30.0                        # sat reading
+        self.assertFalse(t.flush())             # the pan has gone quiet
+        self.assertTrue(self.lines[1].startswith("perf: pan "))
+        self._frames(t, [(1, 1.5, 30, 0)])
+        t.flush(self.now)
+        self.assertTrue(self.lines[2].startswith("perf: flip "))
+        self.assertIn("1→2", self.lines[2])
+        idle = float(re.search(r"idle_before=([\d.]+)s", self.lines[2])[1])
+        self.assertGreater(idle, 29)
+
+    def test_an_open_burst_keeps_its_timer_and_measures_the_worst_gap(self):
+        t = self._trace()
+        t.frame(0, 1.0, 0, 0, 1.0)
+        self._frames(t, [(0, 1.0, 5, 0), (0, 1.0, 10, 0)])
+        self.now += 0.4                         # a stalled frame inside it
+        t.frame(0, 1.0, 15, 0, 1.0)
+        self.assertTrue(t.flush(), "a live burst must keep the timer armed")
+        self.now += 5
+        self.assertFalse(t.flush())
+        gap = float(re.search(r"max_gap=(\d+)ms", self.lines[0])[1])
+        self.assertGreaterEqual(gap, 400)
+
+    def test_a_settling_render_is_logged_with_its_trigger(self):
+        canvas = PDFCanvas()
+        with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as f:
+            path = f.name
+        try:
+            make_pdf(path)
+            canvas.load(path)
+            lines = []
+            canvas._trace = sidemark.RenderTrace(sink=lines.append)
+            canvas._on_rerender_timeout()
+            self.assertTrue(any(l.startswith("perf: render ")
+                                and "trigger=settle" in l for l in lines),
+                            lines)
+        finally:
+            os.unlink(path)
+
+
 class TestZeroSizeText(unittest.TestCase):
     """Text at `0 Tf` (ÖBB tickets carry a hidden accessible copy that way)
     is painted GIANT by MuPDF; every Sidemark render must paint nothing for

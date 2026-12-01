@@ -7833,6 +7833,101 @@ class FormFieldEditor:
                 f"{bottom:.2f}px {side:.1f}px; }}")
 
 
+class RenderTrace:
+    """`perf:` lines in the session log saying how reading actually goes: how
+    long you sat still, what you did next (zoom, pan, page flip) and what
+    each page render cost — the evidence for deciding what is worth
+    rendering ahead while you read. Two kinds of line:
+
+      perf: zoom 1.42s steps=31 frames=40 max_gap=380ms draw_max=22ms
+            scale 1.10→2.40 page 1 idle_before=48.2s
+      perf: render 412ms trigger=settle page 1 scale 2.40 2246x1591px
+
+    Interactions are read off the FRAMES (`frame`, from the canvas draw): a
+    changed page is a flip, a changed scale a zoom, a moved offset a pan. So
+    every route — pinch, Ctrl+scroll, keys, the scrollbar, MCP — is seen
+    without a hook in each handler, and a new route cannot be forgotten.
+    Consecutive frames of one kind make one BURST, logged once it ends
+    (`flush`, which the canvas arms BURST_GAP_S out). `max_gap` is the
+    longest wait between two frames inside it: what a stall looks like from
+    your seat.
+
+    Plain logic with an injectable clock and sink, so it is testable without
+    a window."""
+
+    BURST_GAP_S = 0.6
+
+    def __init__(self, sink=None, clock=time.monotonic):
+        self._sink = sink or (lambda line: logger.info(line))
+        self._clock = clock
+        self._view = None          # (page, scale, ox, oy) of the last frame
+        self._last_frame = None
+        self._burst = None
+        self._last_activity = None
+
+    def frame(self, page, scale, ox, oy, draw_ms):
+        """One drawn frame. Returns True while a burst is open (the caller
+        then arms `flush`)."""
+        now = self._clock()
+        view = (page, round(scale, 4), round(ox, 1), round(oy, 1))
+        kind = None
+        if self._view is not None and view != self._view:
+            kind = ("flip" if view[0] != self._view[0]
+                    else "zoom" if view[1] != self._view[1] else "pan")
+        old, self._view = self._view, view
+        b = self._burst
+        if b is not None and (kind and kind != b["kind"]
+                              or now - b["last"] > self.BURST_GAP_S):
+            self.flush(now)
+            b = None
+        if kind and b is None:
+            b = self._burst = {
+                "kind": kind, "start": now, "last": now, "steps": 0,
+                "frames": 0, "max_gap": 0.0, "draw_max": 0.0,
+                "from": old, "to": view,
+                "idle": (None if self._last_activity is None
+                         else now - self._last_activity)}
+        if b is not None:
+            if kind:
+                b["steps"] += 1
+                b["last"] = now
+                b["to"] = view
+            if b["frames"] and self._last_frame is not None:
+                b["max_gap"] = max(b["max_gap"], now - self._last_frame)
+            b["frames"] += 1
+            b["draw_max"] = max(b["draw_max"], draw_ms)
+        self._last_frame = now
+        return self._burst is not None
+
+    def flush(self, now=None):
+        """Log the open burst if it has gone quiet (or unconditionally when
+        `now` is given by `frame`, which is closing it)."""
+        b = self._burst
+        if b is None:
+            return False
+        if now is None:
+            now = self._clock()
+            if now - b["last"] <= self.BURST_GAP_S:
+                return True        # still going: keep the timer
+        self._burst = None
+        self._last_activity = b["last"]
+        idle = "-" if b["idle"] is None else "%.1fs" % b["idle"]
+        a, z = b["from"], b["to"]
+        where = ("%d→%d" % (a[0] + 1, z[0] + 1) if b["kind"] == "flip"
+                 else "scale %.2f→%.2f page %d" % (a[1], z[1], z[0] + 1)
+                 if b["kind"] == "zoom" else "page %d" % (z[0] + 1))
+        self._sink("perf: %s %.2fs steps=%d frames=%d max_gap=%.0fms "
+                   "draw_max=%.0fms %s idle_before=%s" % (
+                       b["kind"], b["last"] - b["start"], b["steps"],
+                       b["frames"], b["max_gap"] * 1000, b["draw_max"],
+                       where, idle))
+        return False
+
+    def render(self, ms, trigger, page, scale, size):
+        self._sink("perf: render %.0fms trigger=%s page %d scale %.2f %dx%dpx"
+                   % (ms, trigger, page + 1, scale, size[0], size[1]))
+
+
 class PDFCanvas(Gtk.DrawingArea):
     SCALE_MIN, SCALE_MAX = 0.1, 20.0   # zoom range of the PDF page canvas
     SCROLL_FLIP_THRESHOLD = 3.0   # mouse-wheel notches past the page edge before flipping
@@ -8080,6 +8175,8 @@ class PDFCanvas(Gtk.DrawingArea):
         self._ink_rev = 0
         self._surface_scale = 0.0
         self._rerender_id = None       # GLib timeout handle
+        self._trace = RenderTrace()    # the perf: lines in the session log
+        self._trace_flush_id = None
         self._needs_fit = False        # refit on first draw after load (canvas may not be allocated yet)
 
         self._erasing = False
@@ -8254,7 +8351,7 @@ class PDFCanvas(Gtk.DrawingArea):
         self._pointer_in = False
 
 
-        self.set_draw_func(self._draw)
+        self.set_draw_func(self._traced_draw)
         self.set_focusable(True)
         self.set_can_focus(True)
 
@@ -8762,11 +8859,16 @@ class PDFCanvas(Gtk.DrawingArea):
         surf.set_device_scale(sf, sf)
         return surf
 
-    def _rerender_now(self):
+    def _rerender_now(self, trigger="direct"):
         if not self.page:
             return
         logical_scale = min(max(self.scale, 0.5), 4.0)
+        t0 = time.perf_counter()
         self._page_surface = self._page_to_surface(self.page, logical_scale)
+        self._trace.render((time.perf_counter() - t0) * 1000, trigger,
+                           self.current_page_idx, logical_scale,
+                           (self._page_surface.get_width(),
+                            self._page_surface.get_height()))
         self._surface_scale = logical_scale
         self._ink_surface = None      # it was rendered at the old scale
 
@@ -8924,7 +9026,7 @@ class PDFCanvas(Gtk.DrawingArea):
 
     def _on_rerender_timeout(self):
         self._rerender_id = None
-        self._rerender_now()
+        self._rerender_now("settle")
         self.queue_draw()
         return False
 
@@ -8935,6 +9037,26 @@ class PDFCanvas(Gtk.DrawingArea):
         return px * self.scale + self.offset_x, py * self.scale + self.offset_y
 
     # ── drawing ───────────────────────────────────────────────────────────────
+
+    def _traced_draw(self, area, ctx, width, height):
+        """_draw, timed and fed to the RenderTrace (see there)."""
+        t0 = time.perf_counter()
+        try:
+            self._draw(area, ctx, width, height)
+        finally:
+            if self.page is not None and self._trace.frame(
+                    self.current_page_idx, self.scale, self.offset_x,
+                    self.offset_y, (time.perf_counter() - t0) * 1000):
+                if self._trace_flush_id is None:
+                    self._trace_flush_id = GLib.timeout_add(
+                        int(RenderTrace.BURST_GAP_S * 1000) + 50,
+                        self._on_trace_flush)
+
+    def _on_trace_flush(self):
+        if self._trace.flush():
+            return True            # the burst is still going
+        self._trace_flush_id = None
+        return False
 
     def _draw(self, area, ctx, width, height):
         # how many DEVICE pixels a logical one is — 1.5 on a fractionally
@@ -8997,7 +9119,7 @@ class PDFCanvas(Gtk.DrawingArea):
         ctx.fill()
 
         if self._page_surface is None:
-            self._rerender_now()
+            self._rerender_now("draw")
 
         ctx.save()
         ctx.translate(self.offset_x, self.offset_y)

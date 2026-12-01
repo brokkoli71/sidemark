@@ -188,6 +188,13 @@
     it in the suite: `_loop_beat` frozen at the end of one test's loop makes
     every later moment look like a hang, and a stray warning breaks any test
     counting `assertLogs` records — test the pieces instead.
+  - **`perf:` lines measure reading (row 225).** `RenderTrace` turns the
+    PDF canvas's frames into one line per zoom/pan/flip burst (with the idle
+    time before it and the worst gap between frames) and one per page render
+    (with its trigger: `settle` after a zoom, `draw` after a flip). It reads
+    interactions off the FRAMES, not the handlers, so keep the canvas's draw
+    func as `_traced_draw`; a draw func set straight to `_draw` silently ends
+    the measurement. Text pages are not traced: they have no MuPDF render.
   - **A GTK abort writes NOTHING by itself, so two hooks make it readable (row
     169).** `g_error` kills the process from C: no exception, no
     `sys.excepthook`, and a log that just stops mid-session — which is all the
