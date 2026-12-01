@@ -7129,22 +7129,109 @@ def _form_clear_value(doc, xref):
         xref = int(parent[1].split()[0])
 
 
-def _page_pixmap(page, matrix, clip=None):
+# MuPDF (seen on 1.28.5) paints text set at a font size of zero GIANT — page-
+# sized black glyphs that scale with the zoom — where the spec and every other
+# renderer draw nothing. Zero-size text is a real idiom, not a corrupt file:
+# ÖBB tickets carry their whole text a second time at `0 Tf` as a tagged,
+# accessible copy. So before MuPDF rasterises a page, every text object whose
+# every `Tf` is zero is wrapped in `q 3 Tr … Q` (render mode 3: invisible),
+# which is what the PDF meant. Text extraction, search and selection still
+# read the untouched document — only what gets PAINTED is masked.
+_ZERO_TF = re.compile(rb"(?<![\w.+-])[-+]?(?:0+(?:\.0*)?|\.0+)\s+Tf\b")
+_TF_SIZE = re.compile(rb"(?<![\w.])([-+]?(?:\d+\.?\d*|\.\d+))\s+Tf\b")
+# a BT…ET text object; the lookbehind keeps it off names like /BTx
+_TEXT_OBJECT = re.compile(rb"(?<![^\s\]>)}])BT\b.*?\bET\b", re.S)
+
+
+def _mask_zero_size_text(content):
+    """`content` (a page's content stream bytes) with zero-size text objects
+    made invisible, or None when it has none (the usual case — one C-speed
+    search). A text object that mixes zero and real sizes is left as it is.
+    # ceiling: only the page's own content stream is masked, not Form
+    XObjects it draws, and an `ET` inside a literal string ends the match
+    early; mask inside forms / tokenise properly if a file ever needs it."""
+    if not _ZERO_TF.search(content):
+        return None
+    hits = 0
+
+    def mask(m):
+        nonlocal hits
+        sizes = _TF_SIZE.findall(m.group())
+        if sizes and all(float(s) == 0 for s in sizes):
+            hits += 1
+            return b"q 3 Tr " + m.group() + b" Q"
+        return m.group()
+
+    masked = _TEXT_OBJECT.sub(mask, content)
+    return masked if hits else None
+
+
+def _mask_zero_size_text_in_place(page):
+    """Mask `page`'s zero-size text in its own document — for the throwaway
+    one-page copies the share and image renders already make. True if
+    anything changed."""
+    masked = _mask_zero_size_text(page.read_contents())
+    if masked is None:
+        return False
+    xrefs = page.get_contents()
+    page.parent.update_stream(xrefs[0], masked)
+    for xref in xrefs[1:]:
+        page.parent.update_stream(xref, b"")
+    return True
+
+
+# (document name, page xref, content digest) -> a one-page copy with its
+# zero-size text masked. Keyed on the content so an edited page re-copies; a
+# document holds no weakrefs, hence the bounded dict rather than a weak one.
+_MASKED_PAGES = {}
+_MASKED_PAGES_MAX = 8
+
+
+def _paintable_page(page):
+    """The page to RASTERISE `page`'s content from: `page` itself, or — when
+    it carries zero-size text — a cached copy with that text masked (see
+    _ZERO_TF). Only its content is meant to be painted; annotations and
+    widgets come from the real page, which is the live one."""
+    content = page.read_contents()
+    if not _ZERO_TF.search(content):
+        return page
+    key = (page.parent.name, page.xref, hashlib.sha1(content).digest())
+    shadow = _MASKED_PAGES.get(key)
+    if shadow is None:
+        shadow = fitz.open()
+        shadow.insert_pdf(page.parent, from_page=page.number,
+                          to_page=page.number, annots=False, widgets=False)
+        if not _mask_zero_size_text_in_place(shadow[0]):
+            shadow.close()
+            shadow = None
+        while len(_MASKED_PAGES) >= _MASKED_PAGES_MAX:
+            old = _MASKED_PAGES.pop(next(iter(_MASKED_PAGES)))
+            if old is not None:
+                old.close()
+        _MASKED_PAGES[key] = shadow
+    return page if shadow is None else shadow[0]
+
+
+def _page_pixmap(page, matrix, clip=None, *, ink=False, alpha=True):
     """The page as the canvas shows it: its content and every annotation
     EXCEPT ink. Ink is drawn live from the canvas's own strokes, and the
     page's ink annotations are only as fresh as the last save, so painting
     them too would show erased strokes and double the rest. Everything else
     that rides as an annotation — filled-in form fields above all, then
     highlights, stamps or notes another viewer left — is part of what the page
-    says and is painted as the PDF has it.
+    says and is painted as the PDF has it. `ink=True` paints the saved ink
+    too, for a picture of the page that has no live strokes over it (the
+    thumbnails).
 
     MuPDF has no "all annotations but one type" switch, so a page that has any
     is run through a display list piece by piece; a page with none (the usual
-    case) takes the plain render."""
+    case) takes the plain render. The CONTENT comes from _paintable_page, so
+    zero-size text is never painted giant."""
+    body = _paintable_page(page)
     has_other = page.first_widget is not None or any(
-        a.type[0] != fitz.PDF_ANNOT_INK for a in page.annots())
+        ink or a.type[0] != fitz.PDF_ANNOT_INK for a in page.annots())
     if not has_other:
-        return page.get_pixmap(matrix=matrix, alpha=True, annots=False,
+        return body.get_pixmap(matrix=matrix, alpha=alpha, annots=False,
                                clip=clip)
     m = fitz.mupdf
     fz_page = page.this
@@ -7152,15 +7239,15 @@ def _page_pixmap(page, matrix, clip=None):
     dev = m.fz_new_list_device(dl)
     ctm, cookie = m.FzMatrix(), m.FzCookie()
     try:
-        m.fz_run_page_contents(fz_page, dev, ctm, cookie)
+        m.fz_run_page_contents(body.this, dev, ctm, cookie)
         for annot in page.annots():
-            if annot.type[0] != fitz.PDF_ANNOT_INK:
+            if ink or annot.type[0] != fitz.PDF_ANNOT_INK:
                 m.pdf_run_annot(annot.this, dev, ctm, cookie)
         m.fz_run_page_widgets(fz_page, dev, ctm, cookie)
         m.fz_close_device(dev)
     finally:
         dev = None
-    return fitz.DisplayList(dl).get_pixmap(matrix=matrix, alpha=True,
+    return fitz.DisplayList(dl).get_pixmap(matrix=matrix, alpha=alpha,
                                            clip=clip)
 
 
@@ -31460,7 +31547,8 @@ class PDFEditorWindow(Adw.ApplicationWindow):
             try:
                 page = doc[i]
                 s = self.THUMB_WIDTH / page.rect.width
-                pix = page.get_pixmap(matrix=fitz.Matrix(s, s), alpha=False)
+                pix = _page_pixmap(page, fitz.Matrix(s, s), ink=True,
+                                   alpha=False)
                 tex = Gdk.MemoryTexture.new(
                     pix.width, pix.height, Gdk.MemoryFormat.R8G8B8,
                     GLib.Bytes.new(pix.samples), pix.stride)
@@ -34846,6 +34934,7 @@ class PDFEditorWindow(Adw.ApplicationWindow):
             out.insert_pdf(canvas.document, from_page=idx, to_page=idx)
             canvas._settle_ocg_refs(out)
             page = out[0]
+            _mask_zero_size_text_in_place(page)
             _draw_page_marks(page, _symbolize(notes_model.own_text(idx)), accent)
             zoom = 1500.0 / max(page.rect.width, 1)   # ~1500px is crisp on phones
             pix = page.get_pixmap(matrix=fitz.Matrix(zoom, zoom), alpha=False)
@@ -37420,6 +37509,7 @@ class McpBridge:
             try:
                 out.insert_pdf(x.document, from_page=i, to_page=i)
                 x._settle_ocg_refs(out)
+                _mask_zero_size_text_in_place(out[0])
                 pix = out[0].get_pixmap(matrix=fitz.Matrix(ppp, ppp),
                                         clip=fitz.Rect(x0, y0, x1, y1),
                                         alpha=False)

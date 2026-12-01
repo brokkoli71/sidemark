@@ -129,6 +129,13 @@
   `Page`/xref across a save, rebind it there, and test the RENDER path
   (`canvas.page.read_contents()`), not just the file.
 
+- **Rasterise a PDF page through `_page_pixmap`, never a bare
+  `get_pixmap`.** MuPDF paints text at `0 Tf` as page-sized glyphs that
+  scale with the zoom (ÖBB tickets hide an accessible copy of their text that
+  way); `_paintable_page` masks it on a cached copy. A one-page export copy
+  calls `_mask_zero_size_text_in_place` instead. A new render path that skips
+  both shows the giant glyphs only on such files, so no ordinary test sees it.
+
 - **A text page has no `_path`.** A `.md` opened without a PDF lives in
   `_notes_path`; `_path` is the PDF. Code reading `_path` alone silently
   no-ops in text mode (this is what broke Ctrl+R) — use

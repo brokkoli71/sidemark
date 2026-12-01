@@ -7831,6 +7831,71 @@ class TestEraser(unittest.TestCase):
 
 # ── cached rendering ─────────────────────────────────────────────────────────
 
+class TestZeroSizeText(unittest.TestCase):
+    """Text at `0 Tf` (ÖBB tickets carry a hidden accessible copy that way)
+    is painted GIANT by MuPDF; every Sidemark render must paint nothing for
+    it and leave real text alone."""
+
+    def _doc(self, sizes):
+        """A page with VISIBLE at 12pt near the top, and one text object per
+        entry in `sizes` lower down, each turned to that size after the
+        fact (insert_text refuses 0)."""
+        doc = fitz.open()
+        page = doc.new_page()
+        page.insert_text((50, 60), "VISIBLE", fontsize=12)
+        for i, _ in enumerate(sizes):
+            page.insert_text((50, 600 + 30 * i), "HIDDEN WWW", fontsize=11)
+        content = page.read_contents()
+        for s in sizes:
+            content = content.replace(b" 11 Tf", b" %s Tf" % s, 1)
+        xrefs = page.get_contents()      # one stream per insert_text
+        doc.update_stream(xrefs[0], content)
+        for xref in xrefs[1:]:
+            doc.update_stream(xref, b"")
+        return doc, page
+
+    @staticmethod
+    def _painted(pix, rect):
+        return sum(1 for y in range(int(rect.y0), int(rect.y1))
+                   for x in range(int(rect.x0), int(rect.x1))
+                   if pix.samples[(y * pix.width + x) * pix.n + pix.n - 1])
+
+    def test_zero_size_text_paints_nothing_on_every_path(self):
+        doc, page = self._doc([b"0", b"0.0"])
+        below_visible = fitz.Rect(0, 100, page.rect.width, page.rect.height)
+        top = fitz.Rect(40, 40, 200, 70)
+        self.assertGreater(          # the bug is real in this MuPDF, else
+            self._painted(page.get_pixmap(alpha=True), below_visible), 0)
+        for label in ("plain", "with an annotation", "thumbnail"):
+            if label == "with an annotation":   # the display-list path
+                page.add_highlight_annot(fitz.Rect(300, 50, 320, 60))
+            pix = sidemark._page_pixmap(page, fitz.Matrix(1, 1),
+                                        ink=label == "thumbnail")
+            self.assertEqual(self._painted(pix, below_visible), 0, label)
+            self.assertGreater(self._painted(pix, top), 0, label)
+        self.assertNotIn(b"3 Tr", page.read_contents(),
+                         "the live document was modified")
+        doc.close()
+
+    def test_real_and_mixed_text_objects_are_untouched(self):
+        mask = sidemark._mask_zero_size_text
+        self.assertIsNone(mask(b"BT /F1 10 Tf (a) Tj ET"))
+        self.assertIsNone(mask(b"BT /F1 10  Tf (a) Tj ET"))
+        self.assertIsNone(mask(b"BT /F1 0 Tf (a) Tj /F1 9 Tf (b) Tj ET"))
+        self.assertIsNone(mask(b"BT /F1 0.5 Tf (a) Tj ET"))
+        out = mask(b"BT /F1 9 Tf (a) Tj ET\nBT /F1 0 Tf (b) Tj ET")
+        self.assertIn(b"BT /F1 9 Tf (a) Tj ET\n", out)
+        self.assertIn(b"q 3 Tr BT /F1 0 Tf (b) Tj ET Q", out)
+
+    def test_an_edited_page_is_not_painted_from_a_stale_copy(self):
+        doc, page = self._doc([b"0"])
+        sidemark._page_pixmap(page, fitz.Matrix(1, 1))
+        page.insert_text((50, 300), "ADDED", fontsize=20)
+        pix = sidemark._page_pixmap(page, fitz.Matrix(1, 1))
+        self.assertGreater(self._painted(pix, fitz.Rect(40, 270, 200, 310)), 0)
+        doc.close()
+
+
 class TestRendering(unittest.TestCase):
     def _canvas_with_pdf(self):
         canvas = PDFCanvas()
