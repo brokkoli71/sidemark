@@ -8864,11 +8864,12 @@ class PDFCanvas(Gtk.DrawingArea):
             return
         logical_scale = min(max(self.scale, 0.5), 4.0)
         t0 = time.perf_counter()
-        self._page_surface = self._page_to_surface(self.page, logical_scale)
-        self._trace.render((time.perf_counter() - t0) * 1000, trigger,
-                           self.current_page_idx, logical_scale,
-                           (self._page_surface.get_width(),
-                            self._page_surface.get_height()))
+        self._page_surface = surf = self._page_to_surface(self.page,
+                                                          logical_scale)
+        if surf is not None:           # tracing never fails a render
+            self._trace.render((time.perf_counter() - t0) * 1000, trigger,
+                               self.current_page_idx, logical_scale,
+                               (surf.get_width(), surf.get_height()))
         self._surface_scale = logical_scale
         self._ink_surface = None      # it was rendered at the old scale
 
