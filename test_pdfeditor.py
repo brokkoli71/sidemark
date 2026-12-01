@@ -3651,6 +3651,63 @@ class TestCapture(unittest.TestCase):
             TestSideButtons._run(self, body)
 
 
+class TestOpenFromClipboard(unittest.TestCase):
+    """Ctrl+Alt+O opens the file a copied path (or a file manager's copied
+    file) names."""
+
+    def test_copied_text_names_paths_in_every_usual_shape(self):
+        home = os.path.expanduser("~")
+        self.assertEqual(sidemark.paths_in_text(
+            "/a/b c.pdf\n  '/q/x.pdf'  \n\"~/y.md\"\nfile:///t/s%20p.pdf\n"
+            "see the notes\nhttps://x.org/a.pdf\n\n"),
+            ["/a/b c.pdf", "/q/x.pdf", home + "/y.md", "/t/s p.pdf"])
+        self.assertEqual(sidemark.paths_in_text("just words"), [])
+
+    def _press(self, win):
+        return win._on_key(None, Gdk.KEY_o, 0,
+                           Gdk.ModifierType.CONTROL_MASK
+                           | Gdk.ModifierType.ALT_MASK)
+
+    @staticmethod
+    def _pump_until(cond):
+        for _ in range(400):
+            if cond():
+                return True
+            GLib.MainContext.default().iteration(False)
+            time.sleep(0.005)
+        return cond()
+
+    def test_a_copied_path_and_a_copied_file_both_open(self):
+        with tempfile.TemporaryDirectory() as d:
+            pdfs = [os.path.join(d, n) for n in ("one copy.pdf", "two.pdf")]
+            for p in pdfs:
+                make_pdf(p)
+
+            def opened(win, path):
+                return any(s._path == path for s in win._sessions)
+
+            def body(win):
+                cb = win.get_clipboard()
+                cb.set(f"'{pdfs[0]}'\n")
+                self.assertTrue(self._press(win))
+                self.assertTrue(self._pump_until(lambda: opened(win, pdfs[0])))
+                flist = Gdk.FileList.new_from_list(
+                    [Gio.File.new_for_path(pdfs[1])])
+                cb.set_content(Gdk.ContentProvider.new_for_value(
+                    GObject.Value(Gdk.FileList, flist)))
+                self.assertTrue(self._press(win))
+                self.assertTrue(self._pump_until(lambda: opened(win, pdfs[1])))
+                n = len(win._sessions)
+                cb.set(os.path.join(d, "gone.pdf"))
+                with mock.patch.object(win, "_toast") as toast:
+                    self._press(win)
+                    self.assertTrue(self._pump_until(lambda: toast.called))
+                self.assertIn("gone.pdf", toast.call_args[0][0])
+                self.assertEqual(len(win._sessions), n)
+
+            TestSideButtons._run(self, body)
+
+
 class TestSideButtonSwap(unittest.TestCase):
     """Settings → "Swap for page turning" flips which of 8/9 turns back a
     page, in the one helper every side-button path asks (the window, the

@@ -265,6 +265,7 @@ the plain `[[…]]` text, so links round-trip through Obsidian.
 |-----|--------|
 | `Ctrl+O` | Open file (in a new tab) |
 | `Ctrl+Shift+O` | Open recent |
+| `Ctrl+Alt+O` | Open the file whose path is on the clipboard |
 | `Ctrl+N` | New blank A4 PDF (in a new tab); ☰ **New…** asks for A4, a 16:9 slide or US Letter |
 | `Ctrl+Alt+N` | New text page — endless Markdown paper you can draw on |
 | Drawing on a text page | The pen, highlighter, eraser, lasso, pan and zoom tools all work on the paper exactly as they do on a PDF, and every mouse button is rebindable the same way — switching modes needs no relearning |

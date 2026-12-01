@@ -3245,6 +3245,25 @@ def polyline_residual(pts, verts):
         for x, y in pts)
 
 
+def paths_in_text(text):
+    """The file paths a piece of copied text names, one per line: a plain
+    path, `~/…`, a file:// URI (percent-escapes decoded), or any of those in
+    the quotes a "copy as path" adds. Lines that are none of these (a
+    sentence, a web URL) are dropped rather than guessed at."""
+    paths = []
+    for line in text.splitlines():
+        line = line.strip()
+        if len(line) >= 2 and line[0] == line[-1] and line[0] in "'\"":
+            line = line[1:-1].strip()
+        if line.startswith("file://"):
+            line = Gio.File.new_for_uri(line).get_path() or ""
+        elif line.startswith("~"):
+            line = os.path.expanduser(line)
+        if line.startswith("/"):
+            paths.append(line)
+    return paths
+
+
 def open_path_corners(pts, tol_frac=0.045, gain=2.5):
     """The corners of an OPEN stroke drawn as a run of straight segments — a
     "path of lines" (row 127). Empty when the stroke reads as one line.
@@ -28288,6 +28307,7 @@ class PDFEditorWindow(Adw.ApplicationWindow):
             ("File",          None),
             ("Ctrl+O",        "Open file…"),
             ("Ctrl+Shift+O",  "Open recent…"),
+            ("Ctrl+Alt+O",    "Open the path on the clipboard"),
             ("Ctrl+N",        "New blank PDF"),
             ("Ctrl+Alt+N",    "New text page (write and draw on endless paper)"),
             ("Text page",     None),
@@ -34259,17 +34279,50 @@ class PDFEditorWindow(Adw.ApplicationWindow):
         elif isinstance(value, Gio.File):
             paths = [value.get_path()]
         elif isinstance(value, str):
-            for line in value.splitlines():
-                line = line.strip()
-                if not line:
-                    continue
-                paths.append(Gio.File.new_for_uri(line).get_path()
-                             if line.startswith("file://") else line)
+            paths = paths_in_text(value)
         else:
             logger.warning("DnD: unhandled value type %s", type(value))
         return [p for p in paths if p]
 
-    def _open_dropped(self, paths):
+    def _open_from_clipboard(self):
+        """Ctrl+Alt+O: open the file(s) the clipboard names — a path copied
+        from a terminal or chat, or files copied in a file manager (a FileList).
+        Then exactly what a drop does: one opens, several ask open-or-merge."""
+        cb = self.get_clipboard()
+        fmts = cb.get_formats()
+
+        def done(paths):
+            missing = [p for p in paths if not os.path.isfile(p)]
+            found = [p for p in paths if os.path.isfile(p)]
+            if not found:
+                self._toast(f"No such file: {missing[0]}" if missing
+                            else "The clipboard holds no file path")
+                return
+            self._open_dropped(found, "Ctrl+Alt+O opens a PDF, PPTX, or "
+                                      "Markdown path from the clipboard")
+
+        def got_files(_cb, result):
+            try:
+                done(self._dnd_paths(cb.read_value_finish(result)))
+            except GLib.Error as e:
+                logger.warning("clipboard file list unreadable: %s", e.message)
+                done([])
+
+        def got_text(_cb, result):
+            try:
+                done(paths_in_text(cb.read_text_finish(result) or ""))
+            except GLib.Error as e:
+                logger.warning("clipboard text unreadable: %s", e.message)
+                done([])
+
+        if fmts is not None and fmts.contain_gtype(Gdk.FileList.__gtype__):
+            cb.read_value_async(Gdk.FileList, GLib.PRIORITY_DEFAULT, None,
+                                got_files)
+        else:
+            cb.read_text_async(None, got_text)
+
+    def _open_dropped(self, paths, unsupported="Drop a PDF, PPTX, or "
+                                               "Markdown file"):
         """Open dropped files; toast and return False if none are supported.
 
         One file opens straight away, as it always has. SEVERAL ask first —
@@ -34280,8 +34333,7 @@ class PDFEditorWindow(Adw.ApplicationWindow):
         supported = [p for p in paths if p.lower().endswith(self.SUPPORTED_DND)]
         if not supported:
             logger.info("DnD: no supported file among %s", paths)
-            self.toast_overlay.add_toast(
-                Adw.Toast.new("Drop a PDF, PPTX, or Markdown file"))
+            self.toast_overlay.add_toast(Adw.Toast.new(unsupported))
             return False
         if len(supported) == 1:
             logger.info("DnD: opening %s", supported[0])
@@ -36502,6 +36554,9 @@ class PDFEditorWindow(Adw.ApplicationWindow):
                 return True
             if keyval == Gdk.KEY_O and (state & Gdk.ModifierType.SHIFT_MASK):
                 self._show_recent_files()
+                return True
+            if keyval == Gdk.KEY_o and (state & Gdk.ModifierType.ALT_MASK):
+                self._open_from_clipboard()
                 return True
             if keyval == Gdk.KEY_o:
                 self._on_open(None)
