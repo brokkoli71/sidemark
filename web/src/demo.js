@@ -13,6 +13,7 @@
 
 import { PAGES_MIME } from "./sidebar.js";
 import { putHandoff } from "./db.js";
+import { BTN_FINGER } from "./bindings.js";
 
 const frame = document.getElementById("demo-frame");
 const el = {
@@ -109,24 +110,39 @@ const steps = [
 
   {
     id: "buttons",
-    title: "Put a tool on a button",
-    body: "Every mouse button holds a tool, and you say which: click any tool in the bar with your MIDDLE button — the highlighter, say.",
-    hint: "Then use both at once: draw with the left button, highlight with the middle one, nothing to switch. On a touchscreen your finger is a button too: tap a tool with it, and touch does that while the pen and mouse keep theirs.",
-    skipIf: () => !hasButtons(),
-    skipNote: "This one needs a mouse with more than one button.",
-    // What the middle button held when the step OPENED, not a named tool: the
+    // With a mouse the lesson is the MIDDLE button; on a touch-only device
+    // (a phone, a tablet without one) it is the FINGER, which is a button of
+    // its own — so the step teaches whichever input the visitor actually has,
+    // rather than skipping on the devices where touch matters most.
+    get title() { return hasButtons() ? "Put a tool on a button" : "Put a tool on your finger"; },
+    get body() {
+      return hasButtons()
+        ? "Every mouse button holds a tool, and you say which: click any tool in the bar with your MIDDLE button — the highlighter, say."
+        : "Your finger holds a tool of its own — panning, to start with. Tap any tool in the bar with your finger — the highlighter, say — and touch does that.";
+    },
+    get hint() {
+      return hasButtons()
+        ? "Then use both at once: draw with the left button, highlight with the middle one, nothing to switch. On a touchscreen your finger is a button too: tap a tool with it, and touch does that while the pen and mouse keep theirs."
+        : "A stylus keeps its own tool, so pen and finger work side by side, nothing to switch. Tap the pan tool with your finger to get panning back.";
+    },
+    // What the button held when the step OPENED, not a named tool: the
     // lasso is already there by default, so asking for it passed the step
     // before anyone had done anything. The lesson is that YOU choose, so the
     // check is that the choice changed.
     arm(ctx) {
       const a = app();
-      ctx.was = a ? a.bindings.toolFor(2, false, false, false, "pdf") : null;
+      ctx.btn = hasButtons() ? 2 : BTN_FINGER;
+      ctx.was = a ? a.bindings.toolFor(ctx.btn, false, false, false, "pdf") : null;
     },
     check(ctx) {
       const a = app();
-      return !!a && a.bindings.toolFor(2, false, false, false, "pdf") !== ctx.was;
+      return !!a && a.bindings.toolFor(ctx.btn, false, false, false, "pdf") !== ctx.was;
     },
-    done: "Both buttons are live at once. The coloured stripe under each tool says which button it is on.",
+    get done() {
+      return hasButtons()
+        ? "Both buttons are live at once. The coloured stripe under each tool says which button it is on."
+        : "Your finger now has its own tool, and a pen keeps the pen. The stripe under each tool says what holds it.";
+    },
   },
 
   {
