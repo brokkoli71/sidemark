@@ -3058,7 +3058,10 @@ def hand_wobble(pts, seed, amount=1.0):
         nx, ny = -ty / tl, tx / tl
         s = acc[i]
         # pinned at both ends: a line that starts on its target stays on it
-        env = math.sin(math.pi * s / L) ** 0.5
+        # Clamped: at the far end (math.pi * s) / L can round to a hair over
+        # π, sin goes -1e-16, and a negative float ** 0.5 is a COMPLEX number
+        # in Python — which only fails later, at round(), as "cannot draw".
+        env = max(0.0, math.sin(math.pi * s / L)) ** 0.5
         off = amp * env * sum(w * math.sin(f * s + ph) for f, ph, w in waves) / 1.5
         out.append((p[0] + nx * off, p[1] + ny * off))
     return out

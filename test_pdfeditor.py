@@ -2942,6 +2942,25 @@ class TestSvgInk(unittest.TestCase):
         self.assertIn("press", hand)                      # a nib's taper
         self.assertEqual(self._one(line)[0][0]["pts"], hand["pts"])  # seeded
 
+    def test_hand_draws_any_size_of_box(self):
+        """Where a stroke's arc length lands decides whether its far end sits
+        a rounding error past π — then the wobble's envelope was a negative
+        float's square root, a complex number, and "cannot draw" (a 200×34
+        rect at (56, 609) was one). Swept, so the next such size is too."""
+        for w in range(20, 260, 7):
+            for h in (12, 18, 34, 51):
+                for x, y in ((56, 609), (13.3, 101.7)):
+                    svg = (f'<rect x="{x}" y="{y}" width="{w}" '
+                           f'height="{h}"/>')
+                    (st,), _ = self._one(svg, style="hand")
+                    for p in st["pts"]:
+                        self.assertTrue(all(isinstance(v, (int, float)) for v in p))
+        line = [(float(i) * 0.4, 0.0) for i in range(1171)]
+        for seed in range(30):
+            out = sidemark.hand_wobble(line, seed)
+            self.assertTrue(all(isinstance(v, (int, float))
+                                for p in out for v in p))
+
     def test_colour_and_width_fall_back_to_the_pen(self):
         pen = (0.1, 0.2, 0.3)
         strokes, _ = self._one(
