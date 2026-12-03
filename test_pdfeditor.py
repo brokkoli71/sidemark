@@ -3544,6 +3544,212 @@ say({"type": "result", "subtype": "success", "session_id": "sess-1"})
         self._run(body)
 
 
+def make_sections_pdf(path, toc=True):
+    """Two pages of a "paper" whose phrases are hard to point at: page 1
+    opens with a heading in SMALL CAPITALS (capitals and small letters at
+    two sizes, as IEEE sets "III. DATA REUSE"), then body text in which
+    "Lifetime" occurs twice, a phrase that wraps and a word hyphenated
+    across a line end; page 2 holds a "3 Lifetime" heading BELOW a body
+    line that also says "Lifetime". With `toc`, an outline pointing at
+    both headings."""
+    doc = fitz.open()
+    p = doc.new_page(width=595, height=842)
+    x = 72
+    for t, sz in (("III. D", 12), ("ATA", 9.6), (" R", 12), ("EUSE", 9.6)):
+        p.insert_text((x, 100), t, fontsize=sz, fontname="helv")
+        x += fitz.get_text_length(t, "helv", sz)
+    body = ["Lifetime is what we study here, so we", "define it first.",
+            "The lifetime of an index decides the cost of slicing", "it.",
+            "A sentence that ends with Data", "Reuse on the next line and a "
+            "hyphen-", "ated word."]
+    for k, t in enumerate(body):
+        p.insert_text((72, 200 + 12 * k), t, fontsize=10)
+    q = doc.new_page(width=595, height=842)
+    q.insert_text((72, 150), "Lifetime matters, as the next section shows.",
+                  fontsize=10)
+    q.insert_text((72, 400), "3 Lifetime", fontsize=14)
+    q.insert_text((72, 430), "Body text under the heading.", fontsize=10)
+    if toc:
+        # destinations as hyperref writes them: PDF space, y up
+        doc.set_toc([[1, "III. Data Reuse", 1, {"kind": fitz.LINK_GOTO,
+                                                 "to": fitz.Point(72, 842 - 85)}],
+                     [1, "3 Lifetime", 2, {"kind": fitz.LINK_GOTO,
+                                           "to": fitz.Point(72, 842 - 385)}]])
+    doc.save(path)
+    doc.close()
+
+
+class TestPhraseFind(unittest.TestCase):
+    """PageText.find: ONE hit per occurrence, however the PDF sets it —
+    what locate_text, highlights and callouts all count by."""
+
+    def setUp(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d)
+        path = os.path.join(d, "s.pdf")
+        make_sections_pdf(path, toc=False)
+        self.doc = fitz.open(path)
+        self.addCleanup(self.doc.close)
+        self.pt = sidemark.PageText.from_page(self.doc[0])
+
+    def _bands(self, text):
+        return [[self.pt.band(g) for g in self.pt.segments(lo, hi)]
+                for lo, hi in self.pt.find(text)]
+
+    def test_small_capitals_are_one_hit_not_a_rectangle_per_fragment(self):
+        # the case is real: MuPDF's own search splits it
+        self.assertGreater(len(self.doc[0].search_for("Data Reuse")), 2)
+        (hit,) = [h for h in self._bands("data reuse") if h[0][1] < 150]
+        (band,) = hit
+        frags = [r for r in self.doc[0].search_for("Data Reuse") if r.y1 < 150]
+        self.assertLessEqual(band[0], min(r.x0 for r in frags) + 0.5)
+        self.assertGreaterEqual(band[2], max(r.x1 for r in frags) - 0.5)
+
+    def test_a_phrase_that_wraps_is_one_hit_with_a_band_per_line(self):
+        hits = self._bands("Data Reuse")
+        self.assertEqual(len(hits), 2)                 # heading + the wrap
+        self.assertEqual(len(hits[1]), 2)
+        self.assertLess(hits[1][0][1], hits[1][1][1])  # first line first
+        (word,) = self._bands("hyphenated")            # across "hyphen-"
+        self.assertEqual(len(word), 2)
+
+    def test_case_and_spacing_do_not_matter_and_order_is_reading_order(self):
+        hits = self._bands("  LIFETIME ")
+        self.assertEqual(len(hits), 2)
+        self.assertLess(hits[0][0][1], hits[1][0][1])
+        self.assertEqual(self._bands("Data\n  Reuse"), self._bands("data reuse"))
+        self.assertEqual(self._bands("zebra"), [])
+        self.assertEqual(self._bands("   "), [])
+
+
+class TestHeadingDetection(unittest.TestCase):
+    """get_outline's fallback for a PDF without an outline (row 216)."""
+
+    def test_headings_are_told_from_running_heads_labels_and_body(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "h.pdf")
+            doc = fitz.open()
+            filler = "This is body text of the paper which runs on and on"
+            for n in range(3):
+                p = doc.new_page(width=595, height=842)
+                p.insert_text((72, 40), "Journal of Things", fontsize=14)
+                for k in range(25):
+                    p.insert_text((72, 300 + 12 * k), filler, fontsize=10)
+            doc[0].insert_text((72, 100), "Introduction", fontsize=16)
+            doc[1].insert_text((72, 100), "2 Method", fontsize=10)
+            doc[1].insert_text((72, 200), "2.1 The details", fontsize=10)
+            doc[2].insert_text((300, 150), "f, g, h", fontsize=14)
+            doc[2].insert_text((72, 100), "Results", fontsize=16)
+            doc.save(path)
+            doc.close()
+            with fitz.open(path) as doc:
+                found = sidemark.detect_pdf_headings(doc)
+        by = {t: (lvl, i, bb) for lvl, t, i, bb in found}
+        self.assertEqual(set(by), {"Introduction", "2 Method",
+                                   "2.1 The details", "Results"})
+        self.assertEqual(by["Results"][1], 2)
+        self.assertAlmostEqual(by["Results"][2][3], 100, delta=6)
+        self.assertLess(by["2 Method"][0], by["2.1 The details"][0])
+
+
+class TestMcpOutlineAndOccurrences(unittest.TestCase):
+    """Row 216: finding a section without paging through, and aiming at ONE
+    occurrence of a phrase that is on the page several times. Each test
+    builds a PDFEditorWindow (TestMcpBridge._run): the window tier."""
+
+    _settle = staticmethod(TestMcpDrawing._settle)
+
+    def _with(self, body, toc=True):
+        def outer(win, bridge):
+            path = os.path.join(os.path.dirname(win._active_session._path),
+                                "sections.pdf")
+            make_sections_pdf(path, toc=toc)
+            res = bridge.call("open_document", {"path": path})
+            self.assertTrue(res["ok"], res)
+            body(win, bridge, res["result"]["document"])
+        TestMcpBridge._run(self, outer)
+
+    def test_locate_text_gives_one_rect_per_occurrence_numbered(self):
+        def body(win, bridge, doc):
+            hits = bridge.call("locate_text", {"text": "Data Reuse", "page": 1,
+                                               "document": doc})["result"]["hits"]
+            self.assertEqual([h["occurrence"] for h in hits], [1, 2])
+            self.assertNotIn("lines", hits[0])        # small caps: one rect
+            self.assertEqual(len(hits[1]["lines"]), 2)  # wraps: each part
+            life = bridge.call("locate_text", {"text": "lifetime",
+                                               "document": doc})["result"]["hits"]
+            self.assertEqual([(h["page"], h["occurrence"]) for h in life],
+                             [(1, 1), (1, 2), (2, 1), (2, 2)])
+        self._with(body)
+
+    def test_highlights_and_callouts_take_one_occurrence(self):
+        def body(win, bridge, doc):
+            sidemark._save_setting("mcp_allow_edits", True)
+            life = bridge.call("locate_text", {"text": "lifetime", "page": 2,
+                                               "document": doc})["result"]["hits"]
+            heading = life[1]["rect"]
+            res = bridge.call("annotate_page", {
+                "page": 2, "document": doc,
+                "highlights": [{"text": "lifetime", "occurrence": 2},
+                               {"text": "lifetime", "occurrence": 7}],
+                "callouts": [{"at": "Lifetime", "occurrence": 2,
+                              "text": "the section"}]})
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(res["result"]["added"],
+                             {"callouts": 1, "strokes": 1})
+            self.assertTrue(any("occurrence 7" in p
+                                for p in res["result"]["problems"]))
+            s = next(s for _w, s in sidemark.McpBridge(win.get_application())
+                     ._all_sessions() if s._path.endswith("sections.pdf"))
+            (st,) = s.canvas.all_strokes[1]
+            ym = st["pts"][0][1]
+            self.assertTrue(heading[1] <= ym <= heading[3])
+            (mark,) = sidemark._parse_anchors(s.notes_model.get(1))
+            self.assertTrue(heading[1] - 1 <= mark["y"] <= heading[3] + 1)
+        self._with(body)
+
+    def test_outline_places_each_section_at_its_heading(self):
+        def body(win, bridge, doc):
+            out = bridge.call("get_outline", {"document": doc})["result"]
+            self.assertEqual(out["source"], "outline")
+            first, second = out["sections"]
+            self.assertEqual((first["page"], second["page"]), (1, 2))
+            # the heading, not the body line that also says "Lifetime"
+            self.assertTrue(380 <= second["rect"][1] <= 400, second)
+            self.assertTrue(80 <= first["rect"][1] <= 100, first)
+        self._with(body)
+
+    def test_without_an_outline_headings_are_detected(self):
+        def body(win, bridge, doc):
+            out = bridge.call("get_outline", {"document": doc})["result"]
+            self.assertEqual(out["source"], "detected")
+            titles = [(sec["title"], sec["page"]) for sec in out["sections"]]
+            self.assertIn(("3 Lifetime", 2), titles)
+        self._with(body, toc=False)
+
+    def test_a_text_page_outlines_its_markdown_headings(self):
+        def body(win, bridge):
+            win._on_new_text_page()
+            self._settle(400)
+            tp = win._text_page
+            tp.view.get_buffer().set_text(
+                "# Intro\n\nSome text.\n\n## Lifetime\n\nLifetime again.\n")
+            self._settle(300)
+            out = bridge.call("get_outline", {})["result"]
+            self.assertEqual(out["source"], "markdown")
+            (a, b) = out["sections"]
+            self.assertEqual((a["level"], a["title"], b["level"], b["title"]),
+                             (1, "Intro", 2, "Lifetime"))
+            self.assertEqual(a["page"], 1)
+            self.assertLess(a["y"], b["y"])
+            # and a highlight there can pick its occurrence too
+            sidemark._save_setting("mcp_allow_edits", True)
+            res = bridge.call("annotate_page", {"page": 1, "highlights": [
+                {"text": "lifetime", "occurrence": 2}]})
+            self.assertEqual(res["result"]["added"], {"strokes": 1})
+        TestMcpBridge._run(self, body)
+
+
 class TestMcpEndToEnd(unittest.TestCase):
     """The real thing: `sidemark.py --mcp` as its own process, talking to the
     app's bridge over D-Bus — on a PRIVATE dbus-daemon. Not Gio.TestDBus: GTK

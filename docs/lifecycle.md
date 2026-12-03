@@ -86,7 +86,11 @@
   `w._undo_timeline` all land on the FRONT tab; `McpBridge._touch` and
   `_record` write to the session itself. Places on a page are POINTS from
   its top left in both modes; a text page counts in the A4 pages it
-  exports as (`TextPageView.export_pages`).
+  exports as (`TextPageView.export_pages`). A phrase's occurrences are
+  counted in ONE place, `McpBridge._pdf_hits` (`PageText.find`, not
+  `search_for`, which splits small capitals into fragments): locate_text's
+  `occurrence` numbers are what highlights and callouts take, so a tool that
+  searches some other way breaks that agreement.
 - **Ask Claude (row 219) is `claude -p` in the user's FOLDER, read-only.**
   The answer's context is that folder's CLAUDE.md, which is the whole point:
   a session there knows the person. One conversation per document

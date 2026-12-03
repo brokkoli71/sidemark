@@ -646,6 +646,15 @@ MCP_TOOLS = [
      "inputSchema": {"type": "object", "properties": {
          "query": {"type": "string", "minLength": 1}, "document": _MCP_DOC},
          "required": ["query"]}},
+    {"name": "get_outline", "write": False,
+     "description": "A document's sections: level, title, page and where on "
+                    "the page (y, and the heading's rect when it is found "
+                    "there). From the PDF's own outline; without one, "
+                    "headings recognised from the type (source "
+                    "\"detected\": a guess, may miss or mistake some). For "
+                    "a text page, its Markdown headings. The way to find "
+                    "where a section starts without reading page by page.",
+     "inputSchema": {"type": "object", "properties": {"document": _MCP_DOC}}},
     {"name": "list_references", "write": False,
      "description": "A paper's bibliography as Sidemark reads it: each cited "
                     "entry's text, the pages that cite it, and the matching "
@@ -699,9 +708,12 @@ MCP_TOOLS = [
      "inputSchema": {"type": "object", "properties": {"document": _MCP_DOC}}},
     {"name": "locate_text", "write": False,
      "description": "Where a phrase is on the page: one [x0, y0, x1, y1] "
-                    "rectangle in points per occurrence (case-insensitive). "
-                    "The way to aim a drawing at text — circle it, underline "
-                    "it, point an arrow at it — without looking.",
+                    "rectangle in points per occurrence (case-insensitive), "
+                    "numbered per page as `occurrence` — the number "
+                    "annotate_page's highlights and callouts take to mean "
+                    "that one. A phrase that wraps also lists each line's "
+                    "part. The way to aim a drawing at text — circle it, "
+                    "underline it, point an arrow at it — without looking.",
      "inputSchema": {"type": "object", "properties": {
          "text": {"type": "string", "minLength": 1},
          "page": {**_MCP_PAGE, "description": "Only this page (default: "
@@ -723,8 +735,12 @@ MCP_TOOLS = [
          "callouts": {"type": "array", "items": {
              "type": "object", "properties": {
                  "at": {"description": "A phrase on the page (the first "
-                        "match), or [x, y] in points. A numbered marker goes "
-                        "in the margin beside it, linked to the text."},
+                        "match, or the one occurrence names), or [x, y] in "
+                        "points. A numbered marker goes in the margin beside "
+                        "it, linked to the text."},
+                 "occurrence": {"type": "integer", "minimum": 1,
+                                "description": "Which match of the phrase, "
+                                "counted as locate_text counts them."},
                  "text": {"type": "string"},
                  "box": {"description": "Also show the text on the page: "
                          "\"margin\" places a box beside it, or [x, y]."}},
@@ -732,7 +748,11 @@ MCP_TOOLS = [
          "highlights": {"type": "array", "items": {
              "type": "object", "properties": {
                  "text": {"type": "string", "description": "Every match on "
-                          "the page is highlighted."},
+                          "the page is highlighted, or only the one "
+                          "occurrence names."},
+                 "occurrence": {"type": "integer", "minimum": 1,
+                                "description": "Only this match, counted as "
+                                "locate_text counts them."},
                  "color": {"type": "string", "description": "yellow, green, "
                            "blue, pink, orange, purple or #hex; default the "
                            "user's highlighter."}},
@@ -798,7 +818,8 @@ def mcp_handle(msg, call):
                        "read each page with get_page (text is cheap), look "
                        "with get_page_image only where text is not enough — "
                        "a figure, an equation — and ask for just that "
-                       "region; then ONE annotate_page call per page. Aim "
+                       "region; then ONE annotate_page call per page. "
+                       "get_outline finds where a section starts. Aim "
                        "callouts and highlights at phrases rather than "
                        "coordinates."})
     if method == "ping":
@@ -888,6 +909,7 @@ ASK_SECTIONS = {"person": "who the user is and what they know",
 ASK_TOOLS = ("Read", "Grep", "Glob", "WebSearch", "WebFetch") + tuple(
     f"mcp__sidemark__{t}" for t in (
         "list_documents", "get_page", "get_notes", "search", "list_references",
+        "get_outline",
         "get_page_image", "locate_text", "get_selection", "go_to_page",
         "annotate_page", "open_document"))
 ASK_DENIED_TOOLS = ("Edit", "Write", "NotebookEdit", "Bash")
@@ -5529,6 +5551,41 @@ class PageText:
                    and self.chars[i][1] < ry1 and self.chars[i][3] > ry0]
             if hit:
                 out.append((li, hit[0], hit[-1] + 1))
+        return out
+
+    def find(self, needle):
+        """[(lo, hi)] character ranges of `needle` on the page, in reading
+        order, case-insensitive. Any run of whitespace in it matches any run
+        on the page, a line break included, and a word hyphenated across a
+        line end matches the word whole.
+
+        Why not fitz's `search_for`: it hands back rectangles, not hits, and
+        joins pieces only when they share a baseline — a heading in small
+        capitals (capitals and small letters at two sizes) comes back as one
+        rectangle per fragment, and a phrase that wraps as two "hits". A
+        character range is ONE hit however it is set, and `segments` / `band`
+        turn it into one even band per line."""
+        words = needle.split()
+        if not words or not self.chars:
+            return []
+        # the page as a string, lines joined by "\n"; `at` maps a string
+        # position back to its character (None for the joins)
+        s, at = [], []
+        prev_line = None
+        for k, ch in enumerate(self.chars):
+            if prev_line is not None and ch[5] != prev_line:
+                s.append("\n")
+                at.append(None)
+            s.append(ch[4])
+            at.append(k)
+            prev_line = ch[5]
+        brk = r"(?:-\n)?"
+        pat = r"\s+".join(brk.join(re.escape(c) for c in w) for w in words)
+        out = []
+        for m in re.finditer(pat, "".join(s), re.IGNORECASE):
+            ks = [k for k in at[m.start():m.end()] if k is not None]
+            if ks:
+                out.append((ks[0], ks[-1] + 1))
         return out
 
     def band(self, seg):
@@ -38786,6 +38843,91 @@ def remove_assistant_marks(s, pages=None):
 
 
 MCP_IMAGE_MAX_PX = (200, 1600)
+# get_outline: an outline longer than this reports where its entries POINT
+# without finding each title on its page (that reads every page's text);
+# a document without one is scanned for headings this many pages deep.
+OUTLINE_LOCATE_MAX = 150
+OUTLINE_SCAN_PAGES = 300
+
+# "3", "3.1", "III.", "A." — a section number, and how deep it nests
+_HEADING_NUMBER_RE = re.compile(
+    r"^(?:(?P<roman>[IVXL]{1,6})\.|(?P<letter>[A-Z])\.|"
+    r"(?P<arabic>\d{1,2}(?:\.\d{1,2}){0,3})\.?)\s+(?=\S)")
+
+
+def detect_pdf_headings(doc, max_pages=OUTLINE_SCAN_PAGES):
+    """[(level, title, page index, (x0, y0, x1, y1))] — the headings of a
+    PDF that carries no outline, recognised from the type: a short line set
+    LARGER than the body text, or a short line that starts with a section
+    number ("3", "3.1", "III.", "A.") and a capital. Running heads (the same
+    line on three or more pages) and bare page numbers are not headings.
+    Level is the numbering depth where there is one, else the rank of the
+    line's size among the heading sizes.
+    ceiling: a guess by design — a heading in body size with no number is
+    missed, and one that wraps comes back as two. Say "detected" wherever it
+    is shown; a real outline always wins."""
+    lines, sizes = [], Counter()
+    for i in range(min(len(doc), max_pages)):
+        try:
+            blocks = doc[i].get_text("dict", flags=fitz.TEXT_MEDIABOX_CLIP
+                                     | fitz.TEXT_PRESERVE_WHITESPACE)
+        except Exception:
+            continue
+        for block in blocks["blocks"]:
+            for line in block.get("lines", ()):
+                spans = [sp for sp in line["spans"] if sp["text"].strip()]
+                if not spans or abs(line["dir"][1]) > 0.01:
+                    continue            # a rotated line: a margin stamp
+                text = " ".join("".join(sp["text"] for sp in line["spans"])
+                                .split())
+                for sp in spans:
+                    sizes[round(sp["size"], 1)] += len(sp["text"].strip())
+                lines.append((i, text, max(sp["size"] for sp in spans),
+                              tuple(line["bbox"])))
+    if not sizes:
+        return []
+    body = sizes.most_common(1)[0][0]
+    on_pages = {}
+    for i, text, _sz, _bb in lines:
+        on_pages.setdefault(text.lower(), set()).add(i)
+    found = []
+    for i, text, size, bbox in lines:
+        words = text.split()
+        if not 1 <= len(words) <= 14 or not re.search(r"[^\W\d_]", text):
+            continue
+        # a heading starts with a capital (after its number), ends without
+        # punctuation and is no list: that rules out figure labels ("f, g"),
+        # bibliography entries and the ends of sentences
+        if (text[-1] in ".,;:" or text.count(",") >= 2
+                or len(on_pages[text.lower()]) >= 3):
+            continue
+        m = _HEADING_NUMBER_RE.match(text)
+        numbered = m is not None and text[m.end()].isupper()
+        first = text[m.end()] if m else text[0]
+        if not (first.isupper() or first.isdigit()):
+            continue
+        if size >= body * 1.12:
+            found.append((None, text, i, bbox, round(size, 1), numbered, m))
+        elif numbered:
+            found.append((None, text, i, bbox, round(size, 1), True, m))
+    # the sizes headings use on more than one page are the document's
+    # levels; a size only one page has (the title, the authors) ranks
+    # among them by how large it is
+    pages_of = {}
+    for f in found:
+        pages_of.setdefault(f[4], set()).add(f[2])
+    levels = [sz for sz, ps in pages_of.items() if len(ps) >= 2]
+    ranks = {sz: 1 + sum(1 for lv in levels if lv > sz + 0.05)
+             for sz in pages_of}
+    out = []
+    for _l, text, i, bbox, size, numbered, m in found:
+        if numbered:
+            level = (1 if m.group("roman") else 2 if m.group("letter")
+                     else m.group("arabic").count(".") + 1)
+        else:
+            level = min(ranks[size], 3)
+        out.append((level, text, i, bbox))
+    return out
 
 
 def draw_page_grid(surface, px_per_pt, origin):
@@ -39264,15 +39406,142 @@ class McpBridge:
             pages = ([self._page_geometry(kind, x, page)[0]]
                      if page is not None else range(x.n_pages))
             for i in pages:
-                for r in x.document[i].search_for(text):
-                    if len(hits) < self.SEARCH_HITS:
-                        hits.append({"page": i + 1, "rect": [
-                            round(v, 1) for v in (r.x0, r.y0, r.x1, r.y1)]})
+                for n, bands in enumerate(self._pdf_hits(x, i, text), 1):
+                    if len(hits) >= self.SEARCH_HITS:
+                        break
+                    hit = {"page": i + 1, "occurrence": n,
+                           "rect": self._round(self._union(bands))}
+                    if len(bands) > 1:          # it wraps: each line's part
+                        hit["lines"] = [self._round(b) for b in bands]
+                    hits.append(hit)
         else:
             hits = self._sheet_hits(x, text)
             if page is not None:
                 hits = [h for h in hits if h["page"] == int(page)]
+            seen = Counter()
+            for h in hits:
+                seen[h["page"]] += 1
+                h["occurrence"] = seen[h["page"]]
         return {"document": self._path_of(s), "text": text, "hits": hits}
+
+    def _get_outline(self, document=None):
+        _w, s = self._pick(document)
+        kind, x = self._surface_of(s)
+        if kind == "text":
+            return {"document": self._path_of(s), "source": "markdown",
+                    "sections": self._sheet_headings(x)}
+        doc = x.document
+        try:
+            toc = doc.get_toc(simple=False)
+        except Exception:
+            toc = []
+        out = []
+        if toc:
+            locate = len(toc) <= OUTLINE_LOCATE_MAX
+            for entry in toc:
+                level, title, pno = entry[0], entry[1], entry[2]
+                sec = {"level": level, "title": title,
+                       "page": pno if pno >= 1 else None}
+                if pno >= 1 and pno <= x.n_pages:
+                    sec.update(self._toc_place(
+                        x, pno - 1, title,
+                        entry[3] if len(entry) > 3 else {}, locate))
+                out.append(sec)
+            return {"document": self._path_of(s), "source": "outline",
+                    "sections": out}
+        for level, title, i, bbox in detect_pdf_headings(doc):
+            out.append({"level": level, "title": title, "page": i + 1,
+                        "y": round(bbox[1], 1), "rect": self._round(bbox)})
+        res = {"document": self._path_of(s), "source": "detected",
+               "sections": out}
+        if x.n_pages > OUTLINE_SCAN_PAGES:
+            res["scanned_pages"] = OUTLINE_SCAN_PAGES
+        return res
+
+    def _toc_place(self, c, i, title, dest, locate):
+        """Where an outline entry's heading is on page i: {y, rect}. The entry's target point says roughly where (PDF space,
+        y up, so it is turned into page space); the title found on the page
+        NEAREST that point says exactly — a title can also occur in the
+        running head or the text, and the target tells them apart."""
+        y = None
+        to = dest.get("to") if isinstance(dest, dict) else None
+        # a goto or a NAMED destination (hyperref writes those) both resolve
+        # to a point here; anything else (a URI, a launch) has none
+        if to is not None:
+            try:
+                y = (fitz.Point(to) * c.document[i].transformation_matrix).y
+                y = max(0.0, min(y, c.document[i].rect.height))
+            except Exception:
+                y = None
+        place = {} if y is None else {"y": round(y, 1)}
+        if not locate or not title.strip():
+            return place
+        hits = self._pdf_hits(c, i, title)
+        if not hits:
+            # the outline says "3 Lifetime", the page "3. Lifetime" or just
+            # "Lifetime": the words without their number
+            bare = _HEADING_NUMBER_RE.sub("", title.strip())
+            if bare and bare != title.strip():
+                hits = self._pdf_hits(c, i, bare)
+        if not hits:
+            return place
+        if y is None:
+            if len(hits) > 1:
+                return place            # no way to tell which one is meant
+            n = 0
+        else:
+            n = min(range(len(hits)), key=lambda k: abs(hits[k][0][1] - y))
+            if abs(hits[n][0][1] - y) > 72:   # an inch off: not this one
+                return place
+        rect = self._union(hits[n])
+        return {"y": round(rect[1], 1), "rect": self._round(rect)}
+
+    def _sheet_headings(self, x):
+        """A text page's Markdown headings with their export page and y."""
+        _i, _size, (k, offs) = self._page_geometry("text", x, 1)
+        buf = x.view.get_buffer()
+        # the source, line for line the buffer: the rendered buffer hides
+        # each heading's "#" under an invisible tag
+        text = x.view.get_source_text()
+        _ox, oy = x.view.window_to_buffer_coords(Gtk.TextWindowType.WIDGET,
+                                                 0, 0)
+        out = []
+        for level, title, line in markdown_headings(text):
+            ok, it = buf.get_iter_at_line(line)
+            sec = {"level": level, "title": title}
+            if ok:
+                r = x.view.get_iter_location(it)
+                vy = r.y - oy
+                n = max([j for j in range(len(offs) - 1) if offs[j] <= vy],
+                        default=0)
+                sec.update(page=n + 1, y=round((vy - offs[n]) / k, 1))
+            out.append(sec)
+        return out
+
+    @staticmethod
+    def _round(r):
+        return [round(v, 1) for v in r]
+
+    @staticmethod
+    def _union(rects):
+        return (min(r[0] for r in rects), min(r[1] for r in rects),
+                max(r[2] for r in rects), max(r[3] for r in rects))
+
+    @staticmethod
+    def _pdf_hits(c, i, text):
+        """[[band, …] per occurrence] of `text` on PDF page i, in reading
+        order: one band per line the occurrence covers (see PageText.find).
+        locate_text, highlights and callouts all count occurrences HERE, so
+        "occurrence 2" means the same place to each of them."""
+        pt = c._page_text_of(i)
+        hits = [[pt.band(seg) for seg in pt.segments(lo, hi)]
+                for lo, hi in pt.find(text)]
+        if hits:
+            return hits
+        # what our matcher misses but MuPDF's finds (text the rawdict pass
+        # leaves out): its rectangles, one occurrence each, rather than nothing
+        return [[(r.x0, r.y0, r.x1, r.y1)]
+                for r in c.document[i].search_for(text)]
 
     # ── changing (Settings → Let assistants edit; rows 217/218) ─────────────
     # ONE write tool: a page's notes, callouts, highlights and drawings in one
@@ -39337,12 +39606,31 @@ class McpBridge:
         t["toast"].set_title(f"The assistant annotated {where}")
 
     def _hits_on(self, kind, x, i, text, geo=None):
-        """[(x0, y0, x1, y1)] of `text` on page i, in page points."""
+        """[[(x0, y0, x1, y1), …] per occurrence] of `text` on page i, in
+        page points — the same occurrences, in the same order, as
+        locate_text reports."""
         if kind == "pdf":
-            return [(r.x0, r.y0, r.x1, r.y1)
-                    for r in x.document[i].search_for(text)]
-        return [tuple(h["rect"]) for h in self._sheet_hits(x, text)
+            return self._pdf_hits(x, i, text)
+        return [[tuple(h["rect"])] for h in self._sheet_hits(x, text)
                 if h["page"] == i + 1]
+
+    @staticmethod
+    def _occurrence(spec, hits, what, problems):
+        """The occurrences a highlight or callout means: all of them without
+        `occurrence`, else that one (1-based, as locate_text counts). None,
+        with the problem said, when there is no such occurrence."""
+        n = spec.get("occurrence")
+        if n is None:
+            return hits
+        try:
+            n = int(n)
+        except (TypeError, ValueError):
+            n = 0
+        if not 1 <= n <= len(hits):
+            problems.append(f"{what}: occurrence {spec.get('occurrence')} "
+                            f"asked, the page has {len(hits)}")
+            return None
+        return [hits[n - 1]]
 
     def _annotate_page(self, page, notes=None, callouts=None, highlights=None,
                        drawings=None, replace=False, document=None):
@@ -39374,10 +39662,15 @@ class McpBridge:
         for h in highlights:
             h = {"text": h} if isinstance(h, str) else dict(h or {})
             phrase = str(h.get("text") or "").strip()
-            rects = self._hits_on(kind, x, i, phrase, geo) if phrase else []
-            if not rects:
+            found = self._hits_on(kind, x, i, phrase, geo) if phrase else []
+            if not found:
                 problems.append(f"highlight {phrase!r}: not on this page")
                 continue
+            found = self._occurrence(h, found, f"highlight {phrase!r}",
+                                     problems)
+            if found is None:
+                continue
+            rects = [r for bands in found for r in bands]
             col = h.get("color")
             col = (self.HL_COLORS.get(str(col).lower())
                    or svg_color(str(col), None)) if col else hl_c
@@ -39484,18 +39777,24 @@ class McpBridge:
                 problems.append("a callout needs at and text")
                 continue
             if isinstance(at, str):
-                rects = c.document[i].search_for(at)
-                if not rects:
+                found = self._pdf_hits(c, i, at)
+                if not found:
                     problems.append(f"callout at {at!r}: not on this page")
                     continue
-                r = rects[0]
-                ym = (r.y0 + r.y1) / 2
+                if co.get("occurrence") is None:
+                    found = found[:1]           # a phrase means its first
+                found = self._occurrence(co, found, f"callout at {at!r}",
+                                         problems)
+                if found is None:
+                    continue
+                rx0, ry0, _rx1, ry1 = found[0][0]     # its first line
+                ym = (ry0 + ry1) / 2
                 # the anchor sits in the margin beside the LINE, like a margin
                 # note, so its circle covers no words
                 row = [ln for ln in lines if ln[1] - 1 <= ym <= ln[3] + 1
-                       and ln[0] <= r.x0 + 1]
-                lx = min((ln[0] for ln in row), default=r.x0)
-                ax = lx - 9 if lx - 9 >= 6 else r.x0
+                       and ln[0] <= rx0 + 1]
+                lx = min((ln[0] for ln in row), default=rx0)
+                ax = lx - 9 if lx - 9 >= 6 else rx0
                 ay = ym
             else:
                 try:
