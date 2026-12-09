@@ -62,6 +62,8 @@ Safari is not supported.
   the four rulings, delete, hide, bookmark, and merge several dropped PDFs into
   one document with a chapter each. In the page strip, Shift marks a run of
   pages and Ctrl picks out individual ones.
+  Switch on **Continuous scroll** in the ☰ menu and the pages follow one
+  another as you scroll.
 - **Find things** — search across the PDF text and your notes, plus an outline
   and thumbnail sidebar.
 - **Present** (`F5`) — a bare mirror for a second screen with your ink

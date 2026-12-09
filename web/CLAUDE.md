@@ -85,6 +85,7 @@ npm test                                              # all the runners
 | `anchors.mjs` | 12 | legacy text boxes read as callouts, the new callout's placeholder, covered dots |
 | `paging.mjs` | 885 | insert/delete/reorder re-key notes, runs, bookmarks, hidden, outline |
 | `pwa.mjs` | 124 | the precache list vs the directory, the manifest, the share-target handoff, what a scanned code may be |
+| `strip.mjs` | 28 | the continuous strip: layout, hand-over moves nothing, ends, follow, flip |
 | `render.mjs` | 38 | fit against a container with no size, render scale, the preview pass, two renders racing, prefetch |
 | `wiring.mjs` | — | callbacks supplied, bare calls resolve, DOM ids exist |
 
@@ -410,6 +411,25 @@ soft, or a beat late, with nothing in the console.
   better placeholder and a soft one is a visible step backwards; and when the
   full render is already small enough that the preview would be the same work
   twice.
+
+## The continuous strip (row 213)
+
+The desktop's design, ported as it is (`docs/pages.md`): ONE current page that
+every tool works on, and the other pages laid out around it from its own
+offsets (`_stripLayout`), drawn read-only (`_drawStripOthers`, one neighbour
+render at a time, cached with its ink). The current role moves to the page in
+the middle of the view once the view rests, or to the page pressed
+(`_switchCurrent`, which moves NOTHING on screen). A switch in the ☰ menu,
+stored as `continuous`, off by default; never in LIVE mode, where a strip would
+fetch every page just to learn its size.
+
+- **Every pan and zoom goes through `_viewMoved`**, which clamps the ends and
+  queues the follow. A new way of moving the view that skips it scrolls past
+  the strip's ends.
+- **`_pageDims(i)` answers the CURRENT page from `pageW/pageH`**, so read a
+  page's size before moving `pageIndex` to it, or you get the old page's.
+- Not ported: a stroke or text drag crossing pages (row 214) and each page's
+  notes beside it (row 215) — see `docs/open-ends.md`.
 
 ## Browser differences (measured, not assumed)
 

@@ -59,6 +59,8 @@ export const MIN_ZOOM = 0.05, MAX_ZOOM = 16;
  * appearing. Only worth doing when the real bitmap is meaningfully bigger;
  * below that the preview is the same work twice. */
 export const PREVIEW_SIDE = 700;
+// the continuous strip: px between two pages, and rendered neighbours kept
+export const STRIP_GAP = 14.0, STRIP_CACHE = 12;
 
 export const STRAIGHT_HOLD_MS = 500;   // hold still this long mid-stroke to snap
 // The same hold time, so there is only one to learn. What separates the two is
@@ -176,8 +178,9 @@ export class Surface {
     // stripes read from them, so both have to hear about the correction
     this.onHeldModsCorrected = opts.onHeldModsCorrected || (() => {});
 
-    // The document, and which page is in front. Sidemark shows ONE page at a
-    // time and flips between them; it is not a continuous scroll.
+    // The document, and which page is in front. There is always ONE current
+    // page — every tool and coordinate works on it — and the continuous strip
+    // (below) only adds the other pages around it.
     this.doc = null;
     this.pageIndex = 0;
     this.pageW = PAGE_W;
@@ -237,6 +240,15 @@ export class Surface {
     // canvas only paints them
     this.searchRects = null;
 
+    // the continuous strip (row 213): off by default, like the desktop's switch
+    this.continuous = false;
+    this._dims = new Map();        // page → [w, h], every page's size
+    this._dimsFor = null;          // which doc/pageCount `_dims` describes
+    this._stripCache = new Map();  // page → { scale, canvas, inked, inkKey }
+    this._stripBusy = false;       // one neighbour render at a time
+    this._stripChosen = null;      // the view in which a page was CHOSEN
+    this._followTimer = null;
+
     this._install();
     this._installResizeWatch();
   }
@@ -251,6 +263,7 @@ export class Surface {
 
   async setDoc(doc, page = 0) {
     this.doc = doc;
+    this._resetStrip();
     this._words.clear();
     this.textSelection = [];
     this.undoStack.length = 0;
@@ -262,6 +275,15 @@ export class Surface {
   async setPage(index, { fit = false } = {}) {
     if (!this.doc) return;
     index = Math.max(0, Math.min(this.doc.pageCount - 1, index));
+    // In the strip a page already in view is not GONE TO, it is made current
+    // where it stands: an undo on the page below, or a thumbnail of a page you
+    // can see, must not jump the view.
+    if (!fit && index !== this.pageIndex && this._isStrip()
+        && this._stripVisible(index)) {
+      this._switchCurrent(index);
+      return;
+    }
+    const scrollTo = !fit && index !== this.pageIndex && this._isStrip();
     if (index !== this.pageIndex) {
       // A selection belongs to the page it was made on. Carried across, its
       // frame draws over ink that is no longer there and its verbs act on
@@ -273,6 +295,12 @@ export class Surface {
     this.pageIndex = index;
     [this.pageW, this.pageH] = await this.doc.pageSize(index);
     if (fit) this.fit();
+    if (scrollTo) {
+      // keep the zoom and put the page's top a little below the view's
+      this.offY = 8;
+      this._clampStrip();
+      this._snapView();
+    }
     this._pageKey = null;
     this.invalidateLayer();
     await this._renderPage();
@@ -296,6 +324,20 @@ export class Surface {
     if (!this.doc) return;
     const next = this.nextPageFor(this.pageIndex, delta);
     if (next === null) return;
+    if (this._isStrip()) {
+      // the strip SCROLLS to the page — its top a little below the view's —
+      // keeping the zoom, and it becomes the current page where it lands
+      const place = this._stripLayout().find((e) => e.page === next);
+      if (place) {
+        this.offY += 8 - place.y;
+        this._switchCurrent(next);
+        this._clampStrip();
+        this._snapView();
+        this.invalidateLayer();
+        this.requestDraw();
+        return;
+      }
+    }
     this.setPage(next, { fit: false });
   }
 
@@ -400,6 +442,337 @@ export class Surface {
     this.requestDraw();
   }
 
+  // ── the continuous strip (row 213) ─────────────────────────────────────────
+  //
+  // The desktop's design, ported as it is (`docs/pages.md`): there is STILL
+  // one current page, and every tool, coordinate, undo op and the notes panel
+  // work on it unchanged. The strip only lays the other pages out AROUND it,
+  // measured from its own offsets so zoom and pan move them all, draws them
+  // read-only, and hands the current role to the page in the middle of the
+  // view, or to the page pressed. A new tool therefore needs no strip code.
+  //
+  // ceiling: a pen stroke, a lasso or a text drag stays on the page it began
+  // on (the desktop cuts a stroke at each page edge, row 214), and the notes
+  // panel shows the current page's notes rather than each page's beside it
+  // (row 215). Port those from the desktop if they are missed here.
+
+  /** Off in LIVE mode by the app: pages arrive one at a time over the wire
+   * there, and a strip would fetch every page to know its size. */
+  _isStrip() {
+    return this.continuous && !!this.doc && this.doc.pageCount > 1;
+  }
+
+  setContinuous(on) {
+    this.continuous = !!on;
+    this._stripChosen = null;
+    if (this._isStrip()) {
+      this._loadDims();
+      this._clampStrip();
+      this._snapView();
+    }
+    this.invalidateLayer();
+    this.requestDraw();
+  }
+
+  _resetStrip() {
+    this._dims = new Map();
+    this._dimsFor = null;
+    this._stripCache.clear();
+    this._stripChosen = null;
+  }
+
+  /** Every page's size, read once per document in the background; until a
+   * size arrives the page is laid out at the current page's size. */
+  async _loadDims() {
+    const doc = this.doc;
+    if (!doc) return;
+    const key = `${doc.pageCount}`;
+    if (this._dimsFor === key) return;
+    this._dimsFor = key;
+    for (let i = 0; i < doc.pageCount; i++) {
+      if (this.doc !== doc) return;
+      try { this._dims.set(i, await doc.pageSize(i)); } catch { /* keep a guess */ }
+    }
+    if (this.doc === doc) { this._clampStrip(); this.requestDraw(); }
+  }
+
+  _pageDims(i) {
+    if (i === this.pageIndex) return [this.pageW, this.pageH];
+    return this._dims.get(i) || [this.pageW, this.pageH];
+  }
+
+  /** The strip's pages in order: every page not hidden, and the current one
+   * always (a hidden page you opened by its thumbnail is still the one you
+   * are on). */
+  _stripOrder() {
+    const n = this.doc ? this.doc.pageCount : 0;
+    const out = [];
+    for (let i = 0; i < n; i++) {
+      if (i === this.pageIndex || !this.doc.notes.isHidden(i)) out.push(i);
+    }
+    return out;
+  }
+
+  /** [{page, x, y, w, h}] in CSS px for the whole strip, measured from the
+   * current page's own offsets: pages centred on its middle line, STRIP_GAP
+   * apart. Arithmetic only. */
+  _stripLayout() {
+    const order = this._stripOrder();
+    const k = order.indexOf(this.pageIndex);
+    if (k < 0) return [];
+    const z = this.zoom, gap = STRIP_GAP;
+    const mid = this.offX + this.pageW * z / 2;
+    const place = (page, y) => {
+      const [w, h] = this._pageDims(page);
+      return { page, x: mid - w * z / 2, y, w: w * z, h: h * z };
+    };
+    const out = [place(this.pageIndex, this.offY)];
+    let y = this.offY + this.pageH * z;
+    for (const i of order.slice(k + 1)) {
+      const e = place(i, y + gap);
+      out.push(e);
+      y = e.y + e.h;
+    }
+    y = this.offY;
+    for (const i of order.slice(0, k).reverse()) {
+      const h = this._pageDims(i)[1] * z;
+      y -= gap + h;
+      out.unshift(place(i, y));
+    }
+    return out;
+  }
+
+  /** The strip page under a screen point, or null (a gap, or off it). */
+  _stripPageAt(sx, sy) {
+    for (const e of this._stripLayout()) {
+      if (sx >= e.x && sx <= e.x + e.w && sy >= e.y && sy <= e.y + e.h) return e.page;
+    }
+    return null;
+  }
+
+  _stripVisible(page) {
+    const e = this._stripLayout().find((p) => p.page === page);
+    return !!e && e.y < this.cssH && e.y + e.h > 0;
+  }
+
+  /** The strip's ends hold a scroll: the first page's top does not come below
+   * the view's top, the last page's bottom not above its bottom — and a strip
+   * shorter than the view is centred. */
+  _clampStrip() {
+    const lay = this._stripLayout();
+    if (!lay.length) return;
+    const ch = this.cssH || 600;
+    const top = lay[0].y, bottom = lay[lay.length - 1].y + lay[lay.length - 1].h;
+    if (bottom - top <= ch) this.offY += (ch - (bottom - top)) / 2 - top;
+    else if (top > 0) this.offY -= top;
+    else if (bottom < ch) this.offY += ch - bottom;
+  }
+
+  _viewKey() {
+    return `${this.pageIndex}:${this.offX.toFixed(1)}:${this.offY.toFixed(1)}:${this.zoom.toFixed(4)}`;
+  }
+
+  /** Every pan and zoom passes here: the strip's ends hold, and the page in
+   * the middle of the view is asked to become current once the view rests. */
+  _viewMoved() {
+    if (!this._isStrip()) return;
+    this._clampStrip();
+    clearTimeout(this._followTimer);
+    this._followTimer = setTimeout(() => this._stripFollow(), 120);
+  }
+
+  /** The page in the middle of the view becomes the current one, so the notes
+   * and the sidebar follow what you read. Never mid-gesture — the page you
+   * draw on stays yours — and not while a page you CHOSE is still where you
+   * chose it. */
+  _stripFollow() {
+    this._followTimer = null;
+    if (!this._isStrip()) return;
+    if (this.active) {               // try again once the gesture is over
+      this._followTimer = setTimeout(() => this._stripFollow(), 120);
+      return;
+    }
+    if (this._stripChosen === this._viewKey()) return;
+    this._stripChosen = null;
+    const mid = (this.cssH || 600) / 2;
+    let best = null, bestD = Infinity;
+    for (const e of this._stripLayout()) {
+      const d = (e.y <= mid && mid <= e.y + e.h) ? 0
+        : Math.min(Math.abs(e.y - mid), Math.abs(e.y + e.h - mid));
+      if (d < bestD) { best = e.page; bestD = d; }
+    }
+    if (best !== null && best !== this.pageIndex) this._switchCurrent(best);
+  }
+
+  /** Make strip page `i` current WITHOUT moving anything on screen: its place
+   * in the strip becomes its offsets. The two bitmaps trade places — the old
+   * current page's goes to the strip cache, the new one's comes out of it —
+   * so neither is rendered again just for changing role. */
+  _switchCurrent(i) {
+    if (i === this.pageIndex || !this.doc) return;
+    const place = this._stripLayout().find((e) => e.page === i);
+    if (!place) return;
+    const old = this.pageIndex;
+    if (this._pageKey && this._pageCanvas && this._pageCanvas.width > 1) {
+      const scale = this._pageCanvas.width / this.pageW;
+      this._stripCache.set(old, { scale, canvas: this._pageCanvas, inked: null, inkKey: null });
+    }
+    // a lasso or text selection belongs to the page it was made on
+    this.clearSelection();
+    this._clearSnap();
+    this.textSelection = [];
+    const dims = this._pageDims(i);    // before the index moves: it reads it
+    this.pageIndex = i;
+    [this.pageW, this.pageH] = dims;
+    this.offX = place.x;
+    this.offY = place.y;
+    const cached = this._stripCache.get(i);
+    this._stripCache.delete(i);
+    if (cached) {
+      this._pageCanvas = cached.canvas;
+      this._pageKey = `${i}@strip`;      // showing: no blurry preview first
+    } else {
+      this._pageKey = null;
+    }
+    // the real size may differ from the guess the layout used
+    if (this.doc.pageSize) {
+      this.doc.pageSize(i).then(([w, h]) => {
+        if (this.pageIndex !== i || (w === this.pageW && h === this.pageH)) return;
+        this._dims.set(i, [w, h]);
+        this.pageW = w; this.pageH = h;
+        this.invalidateLayer(); this.requestDraw();
+      }).catch(() => {});
+    }
+    this.invalidateLayer();
+    this._schedulePageRender();
+    this.onPageChange(i);
+    this.requestDraw();
+  }
+
+  /** The scale a neighbour is rendered at: the current page's, capped the
+   * same way. */
+  _stripScale(w, h) {
+    const dpr = window.devicePixelRatio || 1;
+    let scale = this.zoom * dpr;
+    const side = Math.max(w, h) * scale;
+    if (side > MAX_RENDER_SIDE) scale *= MAX_RENDER_SIDE / side;
+    return scale;
+  }
+
+  /** The OTHER pages of the strip, read-only: paper, the rendered page, its
+   * images and ink, its anchors and search hits. One missing render is asked
+   * for at a time; until it lands a page shows a stale bitmap or white paper. */
+  _drawStripOthers(ctx) {
+    if (!this._isStrip()) return;
+    if (this._dimsFor === null) this._loadDims();
+    const ch = this.cssH, cw = this.cssW;
+    let want = null;
+    for (const e of this._stripLayout()) {
+      if (e.page === this.pageIndex) continue;
+      if (e.y > ch || e.y + e.h < 0 || e.x > cw || e.x + e.w < 0) {
+        // a page just out of view is rendered next, so scrolling meets it ready
+        if (want === null && e.y < ch * 2 && e.y + e.h > -ch) {
+          const c = this._stripCache.get(e.page);
+          const [w, h] = this._pageDims(e.page);
+          if (!c || Math.abs(c.scale - this._stripScale(w, h)) > 1e-3) want = e.page;
+        }
+        continue;
+      }
+      const [w, h] = this._pageDims(e.page);
+      ctx.save();
+      ctx.fillStyle = "#ffffff";
+      ctx.shadowColor = "rgba(0,0,0,0.28)";
+      ctx.shadowBlur = 12;
+      ctx.shadowOffsetY = 2;
+      ctx.fillRect(e.x, e.y, e.w, e.h);
+      ctx.restore();
+      const c = this._stripCache.get(e.page);
+      if (c) {
+        ctx.save();
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = "high";
+        ctx.drawImage(this._stripInked(e.page, c), e.x, e.y, e.w, e.h);
+        ctx.restore();
+      }
+      if (!c || Math.abs(c.scale - this._stripScale(w, h)) > 1e-3) {
+        // visible pages first, whatever a nearby off-screen one asked for
+        if (want === null || !this._stripVisible(want)) want = e.page;
+      }
+      this._asStripPage(e, () => {
+        this._drawSearchHits(ctx);
+        this._drawAnchors(ctx);
+      });
+    }
+    if (want !== null) this._pumpStrip(want);
+  }
+
+  /** Point the canvas at strip page `e` for `fn`, then put everything back
+   * exactly — so the current page's own drawing methods paint another page. */
+  _asStripPage(e, fn) {
+    const saved = [this.pageIndex, this.pageW, this.pageH, this.offX, this.offY];
+    [this.pageW, this.pageH] = this._pageDims(e.page);
+    this.pageIndex = e.page;
+    this.offX = e.x;
+    this.offY = e.y;
+    try { fn(); } finally {
+      [this.pageIndex, this.pageW, this.pageH, this.offX, this.offY] = saved;
+    }
+  }
+
+  /** The page bitmap with its images and ink painted on, cached until the
+   * page's stroke count changes — the other pages cannot be drawn on while
+   * they are not current, so that is the only change to watch for. */
+  _stripInked(page, c) {
+    const strokes = this.doc.strokesFor(page);
+    const key = `${strokes.length}`;
+    if (!strokes.length) return c.canvas;
+    if (c.inked && c.inkKey === key) return c.inked;
+    const out = document.createElement("canvas");
+    out.width = c.canvas.width;
+    out.height = c.canvas.height;
+    const lc = out.getContext("2d");
+    lc.drawImage(c.canvas, 0, 0);
+    lc.setTransform(c.scale, 0, 0, c.scale, 0, 0);
+    // images under ink, as on the current page
+    for (const s of strokes) if (isImage(s)) drawImageObject(lc, s);
+    for (const s of strokes) {
+      if (isImage(s)) continue;
+      lc.fillStyle = rgbCss(s.color, s.opacity);
+      lc.strokeStyle = rgbCss(s.color, s.opacity);
+      drawInkStroke(lc, s.pts, s.width, s.profile);
+    }
+    c.inked = out;
+    c.inkKey = key;
+    return out;
+  }
+
+  /** Render one neighbour, then let the next frame ask for the next. Kept to
+   * STRIP_CACHE pages, the farthest from the current one dropped first. */
+  async _pumpStrip(page) {
+    if (this._stripBusy || !this.doc) return;
+    this._stripBusy = true;
+    const doc = this.doc;
+    try {
+      const [w, h] = this._pageDims(page);
+      const scale = this._stripScale(w, h);
+      const canvas = document.createElement("canvas");
+      await doc.render(page, scale, canvas);
+      if (this.doc !== doc || page === this.pageIndex
+          || canvas.width <= 1 || canvas.height <= 1) return;
+      this._stripCache.set(page, { scale, canvas, inked: null, inkKey: null });
+      while (this._stripCache.size > STRIP_CACHE) {
+        let far = null;
+        for (const k of this._stripCache.keys()) {
+          if (far === null || Math.abs(k - this.pageIndex) > Math.abs(far - this.pageIndex)) far = k;
+        }
+        this._stripCache.delete(far);
+      }
+    } catch { /* a page that will not render stays white */ } finally {
+      this._stripBusy = false;
+    }
+    this.requestDraw();
+  }
+
   // ── view ───────────────────────────────────────────────────────────────────
 
   get cssW() { return this.el.clientWidth; }
@@ -421,6 +794,8 @@ export class Surface {
                                   (h - m * 2) / this.pageH));
     this.offX = (this.cssW - this.pageW * this.zoom) / 2;
     this.offY = (this.cssH - this.pageH * this.zoom) / 2;
+    // the strip's ends hold even a fit: page 1 fitted sits at the top
+    if (this._isStrip && this._isStrip()) this._clampStrip();
     this._snapView();
     this.invalidateLayer();
     this._schedulePageRender();
@@ -485,6 +860,7 @@ export class Surface {
     this.zoom = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, this.zoom * factor));
     this.offX = cx - dx * this.zoom;
     this.offY = cy - dy * this.zoom;
+    this._viewMoved();
     this._snapView();
     this.invalidateLayer();
     this._schedulePageRender();
@@ -495,6 +871,7 @@ export class Surface {
     this._fitted = false;
     this.offX += dx;
     this.offY += dy;
+    this._viewMoved();
     this._snapView();
     this.invalidateLayer();
     this.requestDraw();
@@ -573,6 +950,8 @@ export class Surface {
       this.zoomAt(Math.exp(-e.deltaY * 0.01), e.offsetX, e.offsetY);
       return;
     }
+    // the strip scrolls ACROSS pages; its ends hold the scroll (`panBy`)
+    if (this._isStrip()) { this.panBy(-e.deltaX, -e.deltaY); return; }
     // Scrolling PAST THE EDGE turns the page — the page is the unit of
     // navigation here, so a scroll that has nowhere left to go means "next".
     const pageTop = this.offY;
@@ -595,6 +974,16 @@ export class Surface {
 
   _onDown(e) {
     this.el.setPointerCapture(e.pointerId);
+    // A press on another page of the strip makes it current first, so the
+    // tool works on the page under it — and it stays current until the view
+    // moves, or the middle page would take it straight back.
+    if (this._isStrip() && !this.active) {
+      const hit = this._stripPageAt(e.offsetX, e.offsetY);
+      if (hit !== null && hit !== this.pageIndex) {
+        this._switchCurrent(hit);
+        this._stripChosen = this._viewKey();
+      }
+    }
     const [dx, dy] = this.toDoc(e.offsetX, e.offsetY);
 
     if (e.pointerType === "touch") {
@@ -1920,9 +2309,14 @@ export class Surface {
     // paid: the flag stayed set and the view kept whatever `fit` had made of a
     // container that did not exist yet. `fit` sets the flag again if there is
     // still no box, so this cannot spin.
-    if (this._fitPending) { this._fitPending = false; this.fit(); }
+    if (this._fitPending) {
+      this._fitPending = false;
+      this.fit();
+      if (this._isStrip()) { this._clampStrip(); this._snapView(); }
+    }
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, this.cssW, this.cssH);
+    this._drawStripOthers(ctx);
 
     // the page itself: the rendered PDF, or white paper before one is open.
     // The bitmap is drawn to the page's document-unit rect whatever scale it

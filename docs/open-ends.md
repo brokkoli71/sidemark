@@ -31,6 +31,27 @@ them is unverified rather than finished.
    along — it was chosen on a 1.5× display, so it is a starting point, not a
    result.
 
+## The browser port is behind the desktop (0.8.0) — free to pick up
+
+Desktop features from 0.8.0 that `web/` does not have yet and should. Read
+`web/CLAUDE.md` first; each is a port of a desktop design, not a new one.
+(Zotero, MCP/Ask Claude, Ctrl+Alt+O and Ctrl+Shift+T are left out on purpose:
+they need the local machine or the running desktop app.)
+
+- **The strip's second half** (rows 214/215): the web strip (row 231) keeps a
+  stroke, lasso or text drag on the page it began on, and the notes panel
+  shows the current page's notes, not each page's beside its page.
+- **Links** (rows 197, 199): previews, clicking a preview to go there, backlinks,
+  citation cards. There is no link handling in `web/` at all.
+- **Back / forward through where you were** (row 195): Alt+Left, the landing
+  glow, the side buttons choosing pages or history.
+- **Filling in PDF forms** (row 222): the web shows a filled form's
+  values but cannot edit them.
+- **The abbreviation hover** (row 230): the paper's own definitions only — the
+  library fallback has no papers to draw on in a browser.
+- **The Ctrl+Space command palette** (row 228): check the browser's reserved
+  keys first (`web/CLAUDE.md`, "Verbs the keyboard cannot reach").
+
 ## The share thread (rows 182/186/187/189/190) — what is left
 
 The behaviour is in `docs/share.md` and the reasoning in `ideas.csv`. Only

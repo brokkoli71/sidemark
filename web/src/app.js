@@ -595,6 +595,21 @@ function addMenuLink(label, href) {
 
 applyMobileLayout();
 
+// Continuous scroll (row 213): the pages as one strip, as the desktop's
+// Settings switch. Off by default, like there. Not offered in LIVE mode, where
+// pages arrive one at a time and laying out a strip would fetch every page
+// just to learn its size.
+if (!LIVE) {
+  const on = !!store.get("continuous");
+  surface.setContinuous(on);
+  const item = addMenuToggle("Continuous scroll", on, (v) => {
+    store.set("continuous", v);
+    surface.setContinuous(v);
+  });
+  if (item) item.title = "Show the pages as one strip you scroll through, "
+                       + "instead of one page at a time.";
+}
+
 // The view follows its container through a ResizeObserver inside the Surface,
 // which fires AFTER layout and knows whether you had chosen a zoom. Re-fitting
 // from here as well would run before the canvas had its new size — fitting the
