@@ -8600,8 +8600,14 @@ class TestZeroSizeText(unittest.TestCase):
         doc, page = self._doc([b"0", b"0.0"])
         below_visible = fitz.Rect(0, 100, page.rect.width, page.rect.height)
         top = fitz.Rect(40, 40, 200, 70)
-        self.assertGreater(          # the bug is real in this MuPDF, else
-            self._painted(page.get_pixmap(alpha=True), below_visible), 0)
+        # Whether MuPDF paints `0 Tf` giant depends on the MuPDF build, not on
+        # PyMuPDF's version: Arch's system MuPDF 1.28.7 does, the 1.28.6 that
+        # the PyPI wheel bundles (what CI installs) paints nothing. Without the
+        # bug the "nothing below" half cannot tell masking from MuPDF's own
+        # behaviour, so it is only proven where the bug is real — but the
+        # render paths and "real text still paints" are checked either way.
+        bug_is_real = self._painted(page.get_pixmap(alpha=True),
+                                    below_visible) > 0
         for label in ("plain", "with an annotation", "thumbnail"):
             if label == "with an annotation":   # the display-list path
                 page.add_highlight_annot(fitz.Rect(300, 50, 320, 60))
@@ -8612,6 +8618,9 @@ class TestZeroSizeText(unittest.TestCase):
         self.assertNotIn(b"3 Tr", page.read_contents(),
                          "the live document was modified")
         doc.close()
+        if not bug_is_real:
+            self.skipTest("this MuPDF paints 0 Tf as nothing by itself, so "
+                          "the masking is not what kept the page clean")
 
     def test_real_and_mixed_text_objects_are_untouched(self):
         mask = sidemark._mask_zero_size_text
@@ -23132,11 +23141,21 @@ class TestTextFirstMode(unittest.TestCase):
                 # the same record under a pid that has since died
                 p = subprocess.Popen(["true"])
                 p.wait()
+                # Only W's entry from the record, not the whole file. The record
+                # is per PROCESS, and in a suite this process also holds every
+                # earlier test's window: their apps quit but nothing destroys
+                # them, and their autosave and record timers keep them alive and
+                # re-recording whenever a later test pumps the loop. Copying the
+                # whole file made the count the number of tests run before this
+                # one (24 on CI), not the one window a crash left.
                 with open(own) as f:
-                    left = f.read()
+                    left = [st for st in json.load(f)
+                            if os.path.abspath(a) in
+                            [t["path"] for t in st["tabs"]]]
+                self.assertEqual(len(left), 1)
                 dead = sidemark._live_windows_path(p.pid)
                 with open(dead, "w") as f:
-                    f.write(left)
+                    json.dump(left, f)
                 self.assertEqual(sidemark._adopt_crashed_windows(), 1)
                 self.assertFalse(os.path.exists(dead))
                 stack = sidemark._load_closed_windows()
