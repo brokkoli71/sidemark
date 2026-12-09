@@ -513,7 +513,7 @@ Examples:
   sidemark notes.md
 """
 
-SIDEMARK_VERSION = "0.6.0"
+SIDEMARK_VERSION = "0.8.0"
 
 
 def _build_info():
