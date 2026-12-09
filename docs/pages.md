@@ -108,6 +108,23 @@
   dot from a dismissing click) — except on the card's own link, which still
   follows.
   Clicking a link card's rendered target follows the link (`follow`).
+  - **"abbr" (row 230) breaks two of those rules on purpose.** It shows with
+    ANY tool, not only where a click would follow (there is nothing to
+    follow, and gated on the caret it never shows to someone whose left
+    button is the eraser) — so a press OFF it goes on to the tool instead of
+    being eaten: it came up from a pointer RESTING, maybe a pen about to
+    write. `_update_abbr_hover` yields to a link under the pointer, a press
+    in flight and any other open card.
+- **Abbreviations (row 230)** — `explain_abbreviation` is THE lookup, shared
+  by the page card and the notes/sheet tooltip: the paper's own table
+  first (`abbreviation_table`, read page by page from idle), then the
+  library — never the other way round, because the same letters mean
+  different things per paper. `AbbreviationLibrary` keys a paper by PATH +
+  PAGE COUNT, not mtime (an ink save rewrites the PDF). The Zotero pass is a
+  CHILD PROCESS (`--index-abbreviations`, a fast path before GTK), never a
+  thread: PyMuPDF holds the GIL for a page's text. Every detection rule
+  (`_abbrev_short_ok`/`_abbrev_long_ok`) removes a false hit a real paper
+  produced — loosen one and re-run a real library, not just the tests.
 - **Backlinks (row 199)** — who links HERE. `_backlink_index` maps a link
   KEY (`_link_key`: the destination name when there is one — every `\cite`
   of a key shares it — else page + height) to every source link, built once

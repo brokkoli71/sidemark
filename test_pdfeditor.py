@@ -2548,6 +2548,319 @@ class TestReferenceLinkChoice(unittest.TestCase):
         self.assertFalse(L("mailto:a@b.c"))
 
 
+# ── abbreviations (row 230) ──────────────────────────────────────────────────
+
+def make_abbrev_pdf(path, defined=True):
+    """Two pages: the first defines TNC (hyphenated across a line end, as a
+    justified paper does), the second only uses it — and GEMM, which this
+    paper never defines."""
+    doc = fitz.open()
+    p1 = doc.new_page(width=420, height=300)
+    if defined:
+        p1.insert_text((40, 60), "In recent years the tensor net-", fontsize=11)
+        p1.insert_text((40, 76), "work contraction (TNC) method grew.",
+                       fontsize=11)
+    else:
+        p1.insert_text((40, 60), "An introduction with nothing defined.",
+                       fontsize=11)
+    p2 = doc.new_page(width=420, height=300)
+    p2.insert_text((40, 60), "Slicing makes TNC parallel.", fontsize=11)
+    p2.insert_text((40, 90), "Narrow GEMM dominates the run.", fontsize=11)
+    doc.save(path)
+    doc.close()
+
+
+class TestAbbreviationsFound(unittest.TestCase):
+    """What counts as a definition (row 230) — every negative case here is a
+    false hit a real paper in a Zotero library produced."""
+
+    T = staticmethod(sidemark.abbreviation_table)
+
+    def test_a_definition_is_found_across_a_line_break_with_its_page(self):
+        t = self.T(["Nothing here.\n",
+                    "Lately the tensor net-\nwork contraction (TNC) grew.\n"])
+        self.assertEqual(t["TNC"][0]["lf"].lower(),
+                         "tensor network contraction")
+        self.assertEqual(t["TNC"][0]["page"], 1)
+        self.assertIn("(TNC)", t["TNC"][0]["ctx"])
+
+    def test_spellings_of_one_meaning_are_one_but_two_meanings_stay_two(self):
+        t = self.T(["Tensor network contraction (TNC) is old. Later, "
+                    "tensor-network contractions (TNCs) got fast.",
+                    "We use conjugate gradient (CG) on the core groups (CG)."])
+        self.assertEqual(len(t["TNC"]), 1)
+        self.assertEqual(len(t["CG"]), 2)
+
+    def test_maths_authors_units_and_numbering_are_not_definitions(self):
+        t = self.T([
+            "the probability p(sABC)N/M] where p is small. "
+            "Compare ((AB)C)D versus (AB)(CD) in the order. "
+            "Tobias Schlauch (DLR), Bernard Silenou (HZDR), Claas Faber. "
+            "bandwidth in gigabytes per second (GB/sec) is "
+            "listed in (ii) and (IV) and (A1). "
+            "WHAT WE DO IN THE RESULTS (IN) HERE. "
+            "inference performance to 1,248 TOPS (INT8) for"])
+        self.assertEqual(t, {})
+
+    def test_a_definition_can_sit_inside_its_parentheses(self):
+        t = self.T(["our framework (the Alibaba Cloud Quantum Development "
+                    "Platform, ACQDP) with circuits"])
+        self.assertEqual(t["ACQDP"][0]["lf"],
+                         "Alibaba Cloud Quantum Development Platform")
+
+    def test_a_hovered_word_is_tried_as_its_parts_and_its_singular(self):
+        c = sidemark.abbreviation_candidates
+        self.assertIn("TNC", c("SW-TNC,"))
+        self.assertIn("TNC", c("(TNCs)."))
+        self.assertIn("GPU", c("GPUs"))
+        self.assertEqual(c("—"), [])
+
+
+class TestAbbreviationLibrary(unittest.TestCase):
+    """The library: every paper's definitions, kept between runs."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.file = os.path.join(self._tmp.name, "abbreviations.json")
+        self.lib = sidemark.AbbreviationLibrary(lambda: self.file)
+
+    def _paper(self, name, lf, pages=10):
+        path = os.path.join(self._tmp.name, name)
+        open(path, "w").close()
+        self.lib.put(path, pages, {"GEMM": [{"lf": lf, "page": 0, "ctx": ""}]},
+                     title=name.upper())
+        return path
+
+    def test_the_meaning_most_papers_agree_on_comes_first(self):
+        a = self._paper("a.pdf", "General Matrix Multiplication")
+        self._paper("b.pdf", "general matrix multiplications")
+        self._paper("c.pdf", "Gaussian elimination matrix method")
+        found = self.lib.lookup("GEMM")
+        self.assertEqual(len(found), 2)
+        self.assertEqual(len(found[0]["papers"]), 2)
+        self.assertIn(a, [p[0] for p in found[0]["papers"]])
+
+    def test_the_paper_being_read_is_not_its_own_library(self):
+        a = self._paper("a.pdf", "General Matrix Multiplication")
+        self.assertEqual(self.lib.lookup("GEMM", exclude=a), [])
+
+    def test_it_survives_a_restart_and_knows_a_paper_by_its_page_count(self):
+        a = self._paper("a.pdf", "General Matrix Multiplication", pages=12)
+        again = sidemark.AbbreviationLibrary(lambda: self.file)
+        self.assertIsNotNone(again.table_for(a, 12))
+        self.assertIsNone(again.table_for(a, 13))   # pages were added
+
+    def test_a_paper_whose_file_is_gone_is_dropped(self):
+        a = self._paper("a.pdf", "General Matrix Multiplication")
+        os.remove(a)
+        self.lib.prune()
+        self.assertEqual(self.lib.lookup("GEMM"), [])
+
+    def test_the_paper_answers_before_the_library(self):
+        self._paper("a.pdf", "Gaussian elimination matrix method")
+        own = {"GEMM": [{"lf": "General Matrix Multiplication", "page": 3,
+                         "ctx": ""}]}
+        short, meanings = sidemark.explain_abbreviation("GEMM", [own], self.lib)
+        self.assertEqual(meanings[0]["src"], "here")
+        short, meanings = sidemark.explain_abbreviation("GEMMs", [{}], self.lib)
+        self.assertEqual((short, meanings[0]["src"]), ("GEMM", "library"))
+
+    def test_the_child_process_reads_a_pdf(self):
+        """`--index-abbreviations`, as the background reader runs it: GTK is
+        never imported, one JSON line per paper, an unreadable one says so."""
+        pdf = os.path.join(self._tmp.name, "paper.pdf")
+        make_abbrev_pdf(pdf)
+        bad = os.path.join(self._tmp.name, "broken.pdf")
+        with open(bad, "w") as f:
+            f.write("not a pdf")
+        r = subprocess.run(
+            [sys.executable, sidemark.__file__, "--index-abbreviations"],
+            input=json.dumps([pdf, bad]), capture_output=True, text=True,
+            timeout=60)
+        recs = [json.loads(l) for l in r.stdout.splitlines()]
+        self.assertEqual([x["path"] for x in recs], [pdf, bad])
+        self.assertEqual(recs[0]["pages"], 2)
+        self.assertEqual(recs[0]["table"]["TNC"][0]["page"], 0)
+        self.assertIn("error", recs[1])
+
+
+class TestAbbreviationCard(unittest.TestCase):
+    """Hovering an abbreviation on the page shows its card (row 230)."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        lib = sidemark.AbbreviationLibrary(
+            lambda: os.path.join(self._tmp.name, "abbreviations.json"))
+        patcher = mock.patch.object(sidemark, "ABBREV_LIBRARY", lib)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.lib = lib
+        self.pdf = os.path.join(self._tmp.name, "paper.pdf")
+        make_abbrev_pdf(self.pdf)
+        self.c = self._open(self.pdf)
+
+    def _open(self, path):
+        c = PDFCanvas()
+        c.load(path)
+        for _ in range(100):                 # the idle reading, pumped by hand
+            if c._abbr_job is None:
+                break
+            c._abbr_step(c.document)
+        c.scale, c.offset_x, c.offset_y = 1.0, 0.0, 0.0
+        return c
+
+    def _hover(self, c, word):
+        r = c.page.search_for(word)[0]
+        c._hover_x, c._hover_y = c._pdf_to_screen((r.x0 + r.x1) / 2,
+                                                  (r.y0 + r.y1) / 2)
+        c._update_abbr_hover()
+
+    def test_the_document_is_read_and_remembered(self):
+        self.assertIn("TNC", self.c.abbreviation_table())
+        self.assertIsNotNone(self.lib.table_for(self.pdf, 2))
+
+    def test_hovering_shows_where_the_paper_defines_it_and_goes_there(self):
+        c = self.c
+        c._load_page(1)
+        self._hover(c, "TNC")
+        self.assertIsNotNone(c._link_preview_id)       # waiting to show
+        c._show_abbr_card()
+        p = c._link_preview
+        self.assertEqual((p["type"], p["short"]), ("abbr", "TNC"))
+        self.assertEqual(p["meanings"][0]["src"], "here")
+        surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, 500, 400)
+        c._draw_link_preview(cairo.Context(surf), 500, 400)
+        goto = [a for _b, a in p["hits"] if a[0] == "abbr-goto"]
+        self.assertEqual(goto, [("abbr-goto", 0, "TNC")])
+        c._card_action(goto[0])
+        self.assertEqual(c.current_page_idx, 0)
+        page, rect, _t = c._flash                      # the definition glows
+        defn = c.document[0].search_for("(TNC")[0]
+        self.assertTrue(fitz.Rect(rect).intersects(defn))
+        c.go_back()
+        self.assertEqual(c.current_page_idx, 1)
+
+    def test_a_press_off_the_card_still_reaches_the_tool(self):
+        c = self.c
+        c._load_page(1)
+        self._hover(c, "TNC")
+        c._show_abbr_card()
+        self.assertFalse(c._card_press(400, 290))
+        self.assertIsNone(c._link_preview)
+
+    def test_an_abbreviation_the_paper_does_not_define_comes_from_the_library(self):
+        other = os.path.join(self._tmp.name, "other.pdf")
+        make_abbrev_pdf(other)
+        self.lib.put(other, 2, {"GEMM": [{"lf": "General Matrix Multiplication",
+                                          "page": 4, "ctx": ""}]},
+                     title="Another paper")
+        c = self.c
+        c._load_page(1)
+        self._hover(c, "GEMM")
+        c._show_abbr_card()
+        m = c._link_preview["meanings"][0]
+        self.assertEqual((m["src"], m["lf"]),
+                         ("library", "General Matrix Multiplication"))
+        surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, 500, 400)
+        c._draw_link_preview(cairo.Context(surf), 500, 400)
+        self.assertIn(("open-file", os.path.abspath(other)),
+                      [a for _b, a in c._link_preview["hits"]])
+
+    def test_nothing_shows_for_an_undefined_word_off_or_mid_press(self):
+        c = self.c
+        c._load_page(1)
+        self._hover(c, "GEMM")                 # nobody defines it
+        self.assertIsNone(c._link_preview_id)
+        c._press_tool = "pen"
+        self._hover(c, "TNC")
+        self.assertIsNone(c._link_preview_id)
+        c._press_tool = None
+        with mock.patch.object(PDFCanvas, "explain_abbreviations", False):
+            self._hover(c, "TNC")
+            self.assertIsNone(c._link_preview_id)
+
+    def test_pages_moved_reread_the_definitions(self):
+        c = self.c
+        c.document.move_page(0, -1)            # the definition is now page 2
+        c._document_repaged(lambda old: {0: 1, 1: 0}[old])
+        while c._abbr_job is not None:
+            c._abbr_step(c.document)
+        self.assertEqual(c.abbreviation_table()["TNC"][0]["page"], 1)
+
+
+class TestAbbreviationTooltip(unittest.TestCase):
+    """The notes and a text page explain an abbreviation in a tooltip."""
+
+    def test_the_word_under_the_pointer_is_looked_up_pdf_first(self):
+        v = sidemark.MarkdownNotesView()
+        buf = v.get_buffer()
+        buf.set_text("We use core groups (CG) here.\nThen CG and TNC again.")
+        pdf = {"TNC": [{"lf": "tensor network contraction", "page": 2,
+                        "ctx": ""}]}
+        v.abbreviation_context = lambda: (pdf, None)
+        line2 = buf.get_iter_at_line(1)[1]
+
+        def at(word):
+            it = line2.copy()
+            it.forward_chars(buf.get_text(line2, buf.get_end_iter(), True)
+                             .index(word) + 1)
+            with mock.patch.object(v, "iter_at_buffer_xy",
+                                   return_value=(True, it)):
+                return v.abbreviation_at_buffer_xy(0, 0)
+
+        short, meanings = at("TNC")
+        self.assertEqual((short, meanings[0]["from"]), ("TNC", 0))
+        self.assertIn("p. 3 of the PDF",
+                      sidemark.MarkdownNotesView.abbreviation_markup(short, meanings))
+        short, meanings = at("CG")               # the notes' own definition
+        self.assertEqual(meanings[0]["from"], 1)
+        self.assertIn("this text",
+                      sidemark.MarkdownNotesView.abbreviation_markup(short, meanings))
+        self.assertIsNone(at("again"))
+
+    def test_the_markup_is_escaped(self):
+        m = [{"lf": "a <b> & c", "src": "library",
+              "papers": [("/x.pdf", "R&D <notes>", 0)]}]
+        out = sidemark.MarkdownNotesView.abbreviation_markup("A&B", m)
+        sidemark.Pango.parse_markup(out, -1, "\0")   # raises on broken markup
+
+
+class TestAbbreviationsInWindow(unittest.TestCase):
+    """The notes beside a paper read the PAPER's definitions."""
+
+    def test_a_papers_notes_see_its_definitions(self):
+        errors = []
+        app = Adw.Application(application_id="test.sidemark.abbrevs")
+
+        def on_activate(a):
+            try:
+                with tempfile.TemporaryDirectory() as d:
+                    pdf = os.path.join(d, "paper.pdf")
+                    make_abbrev_pdf(pdf)
+                    win = PDFEditorWindow(a)
+                    win._do_open_file(pdf)
+                    c = win.canvas
+                    for _ in range(200):
+                        if c._abbr_job is None:
+                            break
+                        c._abbr_step(c.document)
+                    table, path = win._panel_notes_view.abbreviation_context()
+                    self.assertIn("TNC", table)
+                    self.assertEqual(os.path.abspath(path),
+                                     os.path.abspath(pdf))
+            except Exception as e:
+                errors.append(e)
+            finally:
+                GLib.timeout_add(50, lambda: a.quit() or False)
+
+        app.connect("activate", on_activate)
+        app.run([])
+        if errors:
+            raise errors[0]
+
+
 class TestCardsGrowWithThePage(unittest.TestCase):
     """Row 207: the ↩ icons and the cards' own text are sized with the page's
     zoom, like the text beside them, not fixed on screen."""

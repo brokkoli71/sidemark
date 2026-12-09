@@ -220,6 +220,10 @@
     while, mostly when you clicked. Tooltips keep away from the pointer by
     construction, never take it, and time themselves. `set_tip_area` is what
     stops it re-rendering the target page on every motion event.
+    **The view has ONE `query-tooltip` handler today, the abbreviations'
+    (`_on_abbr_tooltip`, row 230)** — a rebuilt link preview must join it
+    (one handler deciding which answers), not connect a second: two handlers
+    on one view, the first to return True silently hides the other.
   - *Not built: backlinks (row 100 item 4) — it needs a cross-file index and an
     invalidation story, and should wait until naming targets proves itself.*
 

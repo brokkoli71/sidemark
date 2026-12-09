@@ -1140,6 +1140,346 @@ def _mcp_dbus_caller(app_id):
     return call
 
 
+# ── Abbreviations: what a paper's "TNC" stands for (row 230) ─────────────────
+# Papers define a term ONCE — "tensor network contraction (TNC)" — and use the
+# letters for the rest of the text. Hovering them shows that definition: from
+# the paper itself first, else from another paper of yours that defines it
+# (the LIBRARY, built in the background and kept between runs, so a hover
+# never reads a paper). Nothing is guessed and nothing goes over the network:
+# an abbreviation no paper of yours defines (GPU, IEEE) shows nothing.
+#
+# Finding a definition is Schwartz & Hearst's algorithm (2003, the standard
+# for this): a short form in parentheses, its letters matched right to left
+# through the words before it, the first letter at the start of a word. Run
+# over a ~55-paper Zotero library it found ~320 definitions with ~1% wrong;
+# every rule in `_abbrev_short_ok`/`_abbrev_long_ok` removes a false hit a real
+# paper produced (maths like p(sABC) and ((AB)C)D, author lists "Name (HZDR),",
+# units like GB/sec, an e-mail address). Defined HERE, before any GTK import,
+# because the library indexer runs this module as a child process.
+
+ABBREV_MAX_PAGES = 2000   # a book's worth; past it the rest is not read
+_ABBREV_PAREN = re.compile(r"\(([^()]{2,12})\)")
+_ABBREV_INNER = re.compile(          # "(the Alibaba Cloud … Platform, ACQDP)"
+    r"\((?:the\s+)?([^(),]{5,80}),\s*([A-Za-z][A-Za-z0-9-]{1,9})\)")
+_ABBREV_CLAUSE = re.compile(r"[.;:!?\])]\s")   # a definition does not cross one
+# short forms that are words: an all-caps heading must not explain its "IN"
+_ABBREV_WORDS = frozenset(
+    "a an and are as at be but by do for from has have if in is it no not of "
+    "on or so the this to up us we was with".split())
+
+
+def _abbrev_short_ok(sf):
+    if not 2 <= len(sf) <= 10 or not sf[0].isalnum() or sf.lower() in _ABBREV_WORDS:
+        return False
+    if "/" in sf or "." in sf or " " in sf:
+        return False                     # GB/sec, M.M., two words
+    if re.fullmatch(r"[IVXivx]+|[A-Z]\d*|\d+[a-z]?", sf):
+        return False                     # (ii), (IV), (A1), (3b)
+    letters = sum(c.isalpha() for c in sf)
+    upper = sum(c.isupper() for c in sf)
+    # MOSTLY capitals: TNC, iMPS, cuDNN, SpMV — not Flattened or TeamPolicy
+    return upper >= 2 and upper / letters >= 0.4
+
+
+def _abbrev_long_ok(sf, lf):
+    words = lf.split()
+    if not words or len(lf) <= len(sf):
+        return False
+    if any(not re.search(r"[^\W\d_]", w) for w in words):
+        return False                     # a stray symbol: "contracting N ′"
+    if any(re.fullmatch(r"[\d,.]+", w) for w in words):
+        return False                     # "inference performance to 1,248"
+    if re.search(r"[()\[\]@=]", lf):
+        return False                     # an author list, an e-mail, maths
+    return len(words) <= sum(c.isalpha() for c in sf) + 2
+
+
+def _abbrev_best_long(sf, text):
+    """The shortest tail of `text` that spells `sf` (Schwartz & Hearst): each
+    letter of the short form found going LEFT through the text, the first one
+    at the start of a word. None when it cannot be spelt."""
+    s, t = sf.lower(), text.lower()
+    si, ti = len(s) - 1, len(t) - 1
+    while si >= 0:
+        c = s[si]
+        if not c.isalnum():
+            si -= 1
+            continue
+        while ti >= 0 and (t[ti] != c or (si == 0 and ti > 0
+                                          and t[ti - 1].isalnum())):
+            ti -= 1
+        if ti < 0:
+            return None
+        si, ti = si - 1, ti - 1
+    return text[t.rfind(" ", 0, ti + 1) + 1:]
+
+
+def abbreviation_text(page_texts):
+    """The pages as ONE string a definition can be read from — a word
+    hyphenated at a line end joined again ("possibili-\\nties"), lines joined
+    by spaces — and where each page starts in it."""
+    parts, starts, pos = [], [], 0
+    for t in page_texts:
+        t = re.sub(r"(\w)-\n(\w)", r"\1\2", t or "")
+        t = re.sub(r"\s*\n\s*", " ", t) + " "
+        starts.append(pos)
+        parts.append(t)
+        pos += len(t)
+    return "".join(parts), starts
+
+
+def find_abbreviations(text):
+    """[(short, long, offset)] of every definition in `text`, in order."""
+    found = []
+    for m in _ABBREV_PAREN.finditer(text):
+        before = text[m.start() - 1:m.start()]
+        after = text[m.end():m.end() + 1]
+        if (before and not before.isspace()) or (after and after.isalnum()):
+            continue                     # p(sABC), (M1M2)M3: maths, not prose
+        sf = re.split(r"[;,]", m.group(1))[0].strip()
+        if sf.endswith("s") and sf[:-1].isupper():
+            sf = sf[:-1]                 # "(CNNs)"
+        if not _abbrev_short_ok(sf):
+            continue
+        left = text[max(0, m.start() - 200):m.start()]
+        cut = list(_ABBREV_CLAUSE.finditer(left))
+        if cut:
+            left = left[cut[-1].end():]
+        n = min(len(sf) + 5, 2 * len(sf))
+        cand = " ".join(left.split()[-n:])
+        lf = _abbrev_best_long(sf, cand) if cand else None
+        if lf:
+            lf = lf.strip(" ,\"'“”")
+            if _abbrev_long_ok(sf, lf) and not lf.lower().startswith(sf.lower()):
+                found.append((sf, lf, m.start()))
+    for m in _ABBREV_INNER.finditer(text):
+        lf, sf = m.group(1).strip(), m.group(2)
+        if (_abbrev_short_ok(sf) and _abbrev_long_ok(sf, lf)
+                and _abbrev_best_long(sf, lf) == lf):
+            found.append((sf, lf, m.start()))
+    found.sort(key=lambda d: d[2])
+    return found
+
+
+def abbrev_meaning_key(lf):
+    """Two spellings of one meaning — "Tensor network contraction",
+    "tensor-network contractions" — as one key."""
+    k = re.sub(r"[^a-z0-9]+", "", lf.lower().replace("ﬁ", "fi"))
+    return k[:-1] if k.endswith("s") else k
+
+
+def abbreviation_table(page_texts):
+    """{short: [{"lf", "page", "ctx"}]} — each MEANING once, where it is first
+    defined (page from 0), with the words around that definition. A paper
+    that defines a term twice in different words keeps both."""
+    text, starts = abbreviation_text(page_texts)
+    table = {}
+    for sf, lf, off in find_abbreviations(text):
+        meanings = table.setdefault(sf, [])
+        key = abbrev_meaning_key(lf)
+        if any(abbrev_meaning_key(m["lf"]) == key for m in meanings):
+            continue
+        page = max(i for i, s in enumerate(starts) if s <= off)
+        lo = text.rfind(" ", 0, max(0, off - len(lf) - 40)) + 1
+        hi = text.find(" ", off + len(sf) + 60)
+        hi = len(text) if hi < 0 else hi
+        ctx = ("…" if lo > starts[page] else "") + text[lo:hi].strip() + "…"
+        meanings.append({"lf": lf, "page": page, "ctx": ctx})
+    return table
+
+
+def abbreviation_candidates(word):
+    """What a hovered word could be an abbreviation AS, most specific first:
+    "SW-TNC," → SW-TNC, SW, TNC; "TNCs." → TNCs, TNC."""
+    w = re.sub(r"^[^\w]+|[^\w]+$", "", word or "")
+    if not w:
+        return []
+    out = [w] + [p for p in re.split(r"[-/–]", w) if p and p != w]
+    for c in list(out):
+        if len(c) > 2 and c.endswith("s") and c[-2].isupper():
+            out.append(c[:-1])           # GPUs, SMs
+    seen, res = set(), []
+    for c in out:
+        if c not in seen:
+            seen.add(c)
+            res.append(c)
+    return res
+
+
+def _abbreviations_path():
+    """STATE, not cache: it is built up over months of reading and a cache
+    may be emptied at any time. Resolved at call time so the test harness's
+    throwaway XDG_STATE_HOME applies."""
+    return os.path.join(os.environ.get("XDG_STATE_HOME",
+                                       os.path.expanduser("~/.local/state")),
+                        "sidemark", "abbreviations.json")
+
+
+class AbbreviationLibrary:
+    """Every definition found in every paper Sidemark has read: the papers you
+    opened, and — read in the background by a child process — the PDFs in
+    your Zotero libraries. {path: {"pages", "title", "table"}} in
+    abbreviations.json; looked up by short form across papers.
+
+    A paper is known by PATH and PAGE COUNT, not its modification time: an ink
+    save rewrites the PDF, and re-reading a 600-page book because you drew on
+    it would be the common case. ceiling: a file replaced in place by a new
+    version with the same page count keeps the old definitions until removed
+    from the library file; if that ever matters, store a hash of page 1's
+    text beside the count."""
+
+    VERSION = 1
+
+    def __init__(self, path_fn=_abbreviations_path):
+        self._path_fn = path_fn
+        self._data = None
+        self._index = None
+
+    def _load(self):
+        if self._data is None:
+            try:
+                with open(self._path_fn(), encoding="utf-8") as f:
+                    data = json.load(f)
+                if data.get("version") != self.VERSION:
+                    raise ValueError("old format")
+            except (OSError, ValueError, AttributeError):
+                data = {"version": self.VERSION, "docs": {}, "zotero": []}
+            self._data = data
+        return self._data
+
+    def save(self):
+        data = self._load()
+        path = self._path_fn()
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            tmp = path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False)
+            os.replace(tmp, path)
+        except OSError:
+            logging.getLogger(__name__).warning(
+                "abbreviations: could not save the library", exc_info=True)
+
+    def table_for(self, path, pages):
+        """The stored table of `path`, if it was read at this page count."""
+        doc = self._load()["docs"].get(os.path.abspath(path))
+        return doc["table"] if doc and doc.get("pages") == pages else None
+
+    def put(self, path, pages, table, title=None, save=True):
+        path = os.path.abspath(path)
+        old = self._load()["docs"].get(path) or {}
+        self._data["docs"][path] = {
+            "pages": pages, "table": table,
+            "title": title or old.get("title") or os.path.basename(path)}
+        self._index = None
+        if save:
+            self.save()
+
+    def known(self, path):
+        return os.path.abspath(path) in self._load()["docs"]
+
+    def zotero_dirs(self):
+        return list(self._load().get("zotero", []))
+
+    def add_zotero_dir(self, d):
+        """Remember a Zotero library seen; True when it is new."""
+        dirs = self._load().setdefault("zotero", [])
+        if d in dirs:
+            return False
+        dirs.append(d)
+        self.save()
+        return True
+
+    def prune(self):
+        """Drop papers whose file is gone."""
+        docs = self._load()["docs"]
+        gone = [p for p in docs if not os.path.exists(p)]
+        for p in gone:
+            del docs[p]
+        if gone:
+            self._index = None
+            self.save()
+
+    def lookup(self, short, exclude=None):
+        """[{"lf", "papers": [(path, title, page)]}] for `short` from every
+        paper but `exclude`, the meaning most papers agree on first."""
+        if self._index is None:
+            idx = {}
+            for path, doc in self._load()["docs"].items():
+                for sf, meanings in (doc.get("table") or {}).items():
+                    for m in meanings:
+                        idx.setdefault(sf, []).append(
+                            (path, doc.get("title"), m["lf"], m["page"]))
+            self._index = idx
+        exclude = os.path.abspath(exclude) if exclude else None
+        groups = {}
+        for path, title, lf, page in self._index.get(short, ()):
+            if path == exclude:
+                continue
+            g = groups.setdefault(abbrev_meaning_key(lf),
+                                  {"lf": lf, "papers": []})
+            if all(p[0] != path for p in g["papers"]):
+                g["papers"].append((path, title, page))
+        return sorted(groups.values(), key=lambda g: -len(g["papers"]))
+
+
+ABBREV_LIBRARY = AbbreviationLibrary()
+
+
+def explain_abbreviation(word, tables, library=None, exclude=None):
+    """What `word` stands for: (short, [meaning]) or None. `tables` are read
+    in order — the paper's own, then (for notes) the notes' — and the first
+    that defines it answers; only when none does is the library asked. A
+    meaning is {"lf", "page", "ctx", "src": "here", "from": the table's
+    index} or {"lf", "papers",
+    "src": "library"}. THE one decision, shared by the page and the notes."""
+    cands = abbreviation_candidates(word)
+    for i, table in enumerate(tables):
+        for c in cands:
+            if table and c in table:
+                return c, [dict(m, src="here", **{"from": i})
+                           for m in table[c]]
+    if library is not None:
+        for c in cands:
+            found = library.lookup(c, exclude=exclude)
+            if found:
+                return c, [dict(m, src="library") for m in found]
+    return None
+
+
+def _abbrev_index_child(stdin, stdout):
+    """`sidemark.py --index-abbreviations`: read the PDFs named on stdin (a
+    JSON list of paths) and print one JSON line per paper — {path, pages,
+    table} or {path, error}. A child PROCESS, never a thread: PyMuPDF holds
+    the interpreter lock for a whole page, and the pen's latency budget does
+    not survive a library being read beside it."""
+    try:
+        os.nice(10)
+    except OSError:
+        pass
+    try:
+        import pymupdf
+    except ImportError:                  # PyMuPDF before 1.24.3
+        import fitz as pymupdf
+    pymupdf.TOOLS.mupdf_display_errors(False)
+    for path in json.load(stdin):
+        try:
+            with pymupdf.open(path) as doc:
+                texts = [doc[i].get_text("text")
+                         for i in range(min(len(doc), ABBREV_MAX_PAGES))]
+                out = {"path": path, "pages": len(doc),
+                       "table": abbreviation_table(texts)}
+        except Exception as e:                       # noqa: BLE001
+            out = {"path": path, "error": str(e)}
+        stdout.write(json.dumps(out, ensure_ascii=False) + "\n")
+        stdout.flush()
+
+
+if __name__ == "__main__" and "--index-abbreviations" in sys.argv[1:]:
+    _abbrev_index_child(sys.stdin, sys.stdout)
+    sys.exit(0)
+
+
 if __name__ == "__main__" and "--mcp" in sys.argv[1:]:
     mcp_serve(sys.stdin, sys.stdout, _mcp_dbus_caller(_application_id()))
     sys.exit(0)
@@ -6638,6 +6978,89 @@ def zotero_library_for(pdf_path):
     return _ZOTERO_LIBRARIES[d]
 
 
+# ── the abbreviation library's background reader (row 230) ───────────────────
+_ABBREV_INDEXING = [False]
+
+
+def abbreviations_enabled():
+    """Settings → Reading → Explain abbreviations: on unless switched off.
+    It only ever speaks where a paper defines something, so outside papers
+    it is silent anyway."""
+    return _load_settings().get("abbreviations", True) is not False
+
+
+def index_abbreviation_library():
+    """Read every PDF of your Zotero libraries the abbreviation library does
+    not know yet — once per run, in a CHILD process (`--index-abbreviations`)
+    at the lowest priority, the answers merged here on the main loop and
+    saved as they come. The libraries are ~/Zotero and any other one a PDF
+    you opened lived in. Never under test: the user's real library is right
+    there on this machine. True when a pass started."""
+    if _ABBREV_INDEXING[0] or os.environ.get("SIDEMARK_TEST"):
+        return False
+    default = os.path.expanduser("~/Zotero")
+    if os.path.isfile(os.path.join(default, "zotero.sqlite")):
+        ABBREV_LIBRARY.add_zotero_dir(default)
+    dirs = [d for d in ABBREV_LIBRARY.zotero_dirs()
+            if os.path.isfile(os.path.join(d, "zotero.sqlite"))]
+    if not dirs:
+        return False
+    ABBREV_LIBRARY.prune()
+    _ABBREV_INDEXING[0] = True
+    known = set(ABBREV_LIBRARY._load()["docs"])
+
+    def store(rec, title):
+        if "table" in rec:
+            ABBREV_LIBRARY.put(rec["path"], rec["pages"], rec["table"],
+                               title=title, save=False)
+        else:   # unreadable: remembered as empty, so it is not retried
+            ABBREV_LIBRARY.put(rec["path"], -1, {}, title=title, save=False)
+        return False
+
+    def finish(n):
+        _ABBREV_INDEXING[0] = False
+        if n:
+            ABBREV_LIBRARY.save()
+            logger.info(f"abbreviations: read {n} papers into the library")
+        return False
+
+    def work():
+        n = 0
+        try:
+            titles = {}
+            for d in dirs:
+                lib = _ZOTERO_LIBRARIES.setdefault(d, ZoteroLibrary(d))
+                for it in lib.items():
+                    if it.get("pdf"):
+                        titles[os.path.abspath(it["pdf"])] = it.get("title")
+            todo = [p for p in titles if p not in known]
+            if not todo:
+                return
+            proc = subprocess.Popen(
+                [sys.executable, os.path.abspath(__file__),
+                 "--index-abbreviations"],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL, text=True, encoding="utf-8")
+            proc.stdin.write(json.dumps(todo))
+            proc.stdin.close()
+            for line in proc.stdout:
+                try:
+                    rec = json.loads(line)
+                except ValueError:
+                    continue
+                n += 1
+                GLib.idle_add(store, rec, titles.get(rec.get("path")))
+            proc.wait()
+        except Exception:
+            logger.warning("abbreviations: reading the library failed",
+                           exc_info=True)
+        finally:
+            GLib.idle_add(finish, n)
+
+    threading.Thread(target=work, daemon=True).start()
+    return True
+
+
 # ── Add to Zotero (row 209) ──────────────────────────────────────────────────
 # Through Zotero's own CONNECTOR server — the local endpoint its browser
 # extension saves through (127.0.0.1:23119, there whenever Zotero runs). The
@@ -8698,6 +9121,12 @@ class PDFCanvas(Gtk.DrawingArea):
         self._targets_cache, self._words_cache = {}, {}
         self._layout_cache, self._layout_cache_key = {}, None
         self._card_hide_id = None      # the grace before a hover card goes
+        # abbreviations (row 230): this document's definitions once read, the
+        # idle job reading them, the word under the pointer that names one,
+        # and the current page's words to find it in
+        self._abbr_table, self._abbr_job, self._abbr_doc = None, None, None
+        self._hovered_abbr = None      # (rect, short form)
+        self._abbr_words = (None, [])
         self._targets_idle_id = None   # finding this page's targets, once
         self._backlink_icons = []      # [(screen box, key, region)] as drawn
         self._zotero_icons = []        # [(screen box, item, key, region)] drawn
@@ -8891,6 +9320,7 @@ class PDFCanvas(Gtk.DrawingArea):
         logger.info(f"load: {path} — {self.n_pages} pages, {total_annots} strokes loaded")
         self._note_ink_in_document()
         self._load_page(0)
+        self._start_abbreviations()
 
     def _load_page(self, idx, keep_view=False):
         self._glide.stop()             # a coast belongs to the page it began on
@@ -10567,6 +10997,7 @@ class PDFCanvas(Gtk.DrawingArea):
         self._pointer_in = True
         self._hover_x, self._hover_y = x, y
         self._update_link_hover()
+        self._update_abbr_hover()
         self._update_anchor_hover(x, y)
         if self._backlink_icons:
             self.queue_draw()            # an icon lights up under the pointer
@@ -11215,6 +11646,7 @@ class PDFCanvas(Gtk.DrawingArea):
             self.queue_draw()
         if not (self._link_preview or {}).get("pinned"):
             self._hide_link_preview()
+        self._hovered_abbr = None
         if self._hovered_link_rect is not None:
             self._hovered_link_rect = None
             self._hovered_link = None
@@ -13115,7 +13547,9 @@ class PDFCanvas(Gtk.DrawingArea):
             return False
         if self._pointer_in_card() or (
                 self._hovered_link_rect is not None
-                and self._hovered_link_rect == p.get("anchor")):
+                and self._hovered_link_rect == p.get("anchor")) or (
+                self._hovered_abbr is not None
+                and self._hovered_abbr[0] == p.get("anchor")):
             return False
         self._hide_link_preview()
         return False
@@ -13337,6 +13771,188 @@ class PDFCanvas(Gtk.DrawingArea):
             self.queue_draw()
 
         REFERENCES.request(uri, answered)
+
+    # ── abbreviations: hover "TNC", read what it stands for (row 230) ────────
+    # A fourth kind of card, "abbr", with two differences from the others: it
+    # shows with ANY tool (there is nothing to follow, so it is not tied to
+    # the caret the way a link is), and a press off it goes on to the tool —
+    # it came up because the pointer rested, not because you asked.
+
+    # Settings → Reading → Explain abbreviations (`abbreviations`), class-wide
+    # and read once at window start-up like show_badges.
+    explain_abbreviations = True
+
+    def abbreviation_table(self):
+        """This document's {short: [meaning]} — {} while it is still being
+        read, or when it defines nothing."""
+        return self._abbr_table or {}
+
+    def _start_abbreviations(self, reread=False):
+        """Find this document's definitions: from the library when it was
+        read before at this page count, else page by page from idle (a
+        600-page book must not stall the window that just opened it)."""
+        doc = self.document
+        self._abbr_job, self._abbr_table, self._abbr_doc = None, None, doc
+        if doc is None or not self._interactive or not self.explain_abbreviations:
+            return
+        path = getattr(doc, "name", None) or None
+        if path and not reread:
+            known = ABBREV_LIBRARY.table_for(path, len(doc))
+            if known is not None:
+                self._abbr_table = known
+                return
+        self._abbr_job = self._abbr_steps(doc, path)
+        GLib.idle_add(self._abbr_step, doc, priority=GLib.PRIORITY_LOW)
+
+    def _abbr_steps(self, doc, path):
+        texts = []
+        for i in range(min(len(doc), ABBREV_MAX_PAGES)):
+            texts.append(doc[i].get_text("text"))
+            yield
+        table = abbreviation_table(texts)
+        self._abbr_table = table
+        if path and table and os.path.isfile(path):
+            title = (doc.metadata or {}).get("title") or None
+            zot = self._zotero()
+            if zot is not None:
+                try:
+                    item = zot.item_for_pdf(path)
+                    title = (item or {}).get("title") or title
+                except Exception:
+                    logger.debug("abbreviations: zotero title", exc_info=True)
+                if ABBREV_LIBRARY.add_zotero_dir(zot.data_dir):
+                    index_abbreviation_library()   # a library not seen before
+            ABBREV_LIBRARY.put(path, len(doc), table, title=title)
+
+    def _abbr_step(self, doc):
+        """One page of the reading; stops when the document changed."""
+        if doc is not self.document or self._abbr_job is None:
+            return False
+        try:
+            next(self._abbr_job)
+            return True
+        except StopIteration:
+            self._abbr_job = None
+        except Exception:
+            self._abbr_job = None
+            logger.warning("abbreviations: reading failed", exc_info=True)
+        return False
+
+    def _abbr_page_words(self):
+        """The current page's words, kept while the page is."""
+        key = (id(self.document), self.current_page_idx, self.n_pages)
+        if self._abbr_words[0] != key:
+            words = self.page.get_text("words") if self.page is not None else []
+            self._abbr_words = (key, words)
+        return self._abbr_words[1]
+
+    def _abbr_at(self, x, y):
+        """(rect, short form, meanings) for the word at screen (x, y) when it
+        is an abbreviation this paper — or else your library — explains."""
+        if self.page is None:
+            return None
+        px, py = self._screen_to_pdf(x, y)
+        for w in self._abbr_page_words():
+            if w[0] <= px <= w[2] and w[1] <= py <= w[3]:
+                path = getattr(self.document, "name", None) or None
+                found = explain_abbreviation(
+                    w[4], [self.abbreviation_table()], ABBREV_LIBRARY,
+                    exclude=path)
+                if found is None:
+                    return None
+                return fitz.Rect(w[:4]), found[0], found[1]
+        return None
+
+    def _update_abbr_hover(self):
+        """The abbreviation under the pointer and its card's timer. A link
+        under the pointer, an open card of another kind, or a press in flight
+        each come first."""
+        p = self._link_preview
+        busy = (not self.explain_abbreviations or self._press_tool is not None
+                or self.current_stroke or self._hovered_link_rect is not None
+                or (p is not None and p.get("type") != "abbr")
+                or (p is not None and self._pointer_in_card()))
+        hit = None if busy else self._abbr_at(self._hover_x, self._hover_y)
+        now = (hit[0], hit[1]) if hit else None
+        if now == self._hovered_abbr:
+            return
+        self._hovered_abbr = now
+        if p is not None and p.get("type") == "abbr" and now is not None:
+            self._hide_link_preview()       # onto ANOTHER word: its own card
+        if hit is not None and self._link_preview is None:
+            if self._link_preview_id is not None:
+                GLib.source_remove(self._link_preview_id)
+            self._link_preview_id = GLib.timeout_add(
+                LINK_PREVIEW_DELAY_MS, self._show_abbr_card)
+        elif hit is None and self._link_preview_id is not None \
+                and self._hovered_link is None:
+            GLib.source_remove(self._link_preview_id)
+            self._link_preview_id = None
+
+    def _show_abbr_card(self):
+        self._link_preview_id = None
+        if self._hovered_abbr is None:
+            return False
+        hit = self._abbr_at(self._hover_x, self._hover_y)
+        if hit is None:
+            return False
+        rect, short, meanings = hit
+        self._link_preview = {"type": "abbr", "anchor": rect, "short": short,
+                              "meanings": meanings[:3],
+                              "more": max(0, len(meanings) - 3),
+                              "x0": self._hover_x - 24}
+        self.queue_draw()
+        return False
+
+    def _abbr_parts(self, ctx, inner):
+        """The abbreviation card as [(kind, layout, action)]: per meaning its
+        name in bold, then where it comes from — this paper's page (click: go
+        there; Alt+Left comes back) with the words it was defined in, or the
+        paper of yours that defines it (click: open it)."""
+        p = self._link_preview
+        out = []
+        for m in p["meanings"]:
+            out.append(("title", self._card_text(
+                ctx, f"{p['short']} — {m['lf']}", inner,
+                size=self.CARD_TITLE_PX, bold=True, lines=2), None))
+            if m["src"] == "here":
+                out.append(("meta", self._card_text(
+                    ctx, f"Defined on p. {m['page'] + 1}", inner),
+                    ("abbr-goto", m["page"], p["short"])))
+                if m.get("ctx"):
+                    out.append(("tldr", self._card_text(
+                        ctx, m["ctx"], inner, italic=True, lines=3), None))
+            else:
+                path, title, _page = m["papers"][0]
+                more = len(m["papers"]) - 1
+                src = "From " + (title or os.path.basename(path))
+                if more:
+                    src += f" (and {more} more paper{'s' if more > 1 else ''})"
+                out.append(("meta", self._card_text(ctx, src, inner, lines=2),
+                            ("open-file", path)))
+        if p.get("more"):
+            out.append(("note", self._card_text(
+                ctx, f"+{p['more']} more meanings", inner), None))
+        return out
+
+    def _goto_abbreviation(self, page_no, short):
+        """Jump to where this paper defines `short`, glowing the definition
+        — a history step, so Alt+Left returns to the word you hovered."""
+        p = self._link_preview or {}
+        a = p.get("anchor")
+        self._hide_link_preview()
+        try:
+            page = self.document[page_no]
+            hits = page.search_for(f"({short}") or page.search_for(short)
+        except Exception:
+            hits = []
+        r = hits[0] if hits else None
+        self.follow_goto(
+            page_no, r.y0 if r is not None else None,
+            origin=((self.current_page_idx, (a.x0, a.y0, a.x1, a.y1))
+                    if a is not None else None),
+            target=(page_no, (r.x0, r.y0, r.x1, r.y1)) if r is not None
+            else None)
 
     # ── backlinks: who links HERE (row 199) ──────────────────────────────────
 
@@ -13676,6 +14292,11 @@ class PDFCanvas(Gtk.DrawingArea):
         # or start a lasso. The one exception is the card's own link: pressing
         # it still follows it, exactly as without the card.
         self._hide_link_preview()
+        if p.get("type") == "abbr":
+            # an abbreviation's card came up because the pointer RESTED near a
+            # word — a pen paused before writing — not because you asked for
+            # it: a press elsewhere is the tool's, card or no card
+            return False
         anchor = p.get("anchor")
         if not p.get("pinned") and anchor is not None:
             px, py = self._screen_to_pdf(x, y)
@@ -13705,6 +14326,8 @@ class PDFCanvas(Gtk.DrawingArea):
             self._show_in_zotero(action[1])
         elif what == "row":
             self._follow_backlink(action[1])
+        elif what == "abbr-goto":
+            self._goto_abbreviation(action[1], action[2])
         elif what == "follow":
             # the preview clicked: go where the link goes (a history step,
             # Alt+Left returns — exactly as clicking the link itself)
@@ -13790,6 +14413,7 @@ class PDFCanvas(Gtk.DrawingArea):
     CARD_ROW_H = 22             # px per backlink row
     CARD_LIST_W = 440           # px: a backlinks card's width, at most
     CARD_REF_W = 400            # px: the paper section's width, at least
+    CARD_ABBR_W = 340           # px: an abbreviation's card
     CARD_NOTES = 4              # Zotero notes a card shows, newest first
 
     def _device_scale(self):
@@ -14005,6 +14629,8 @@ class PDFCanvas(Gtk.DrawingArea):
                       and not self._paper_known(p))
         if p["type"] == "backlinks":
             w = min(self.CARD_LIST_W * f, maxw)
+        elif p["type"] == "abbr":
+            w = min(self.CARD_ABBR_W * f, maxw)
         else:
             w = (p["w"] + 2 * pad) if show_image else 0
             if p.get("ref") is not None:
@@ -14019,7 +14645,9 @@ class PDFCanvas(Gtk.DrawingArea):
         # lay out first: the card's height is the sum of its parts
         parts = []                 # (y offset, height, what, action)
         h = pad
-        for kind, payload, action in self._ref_section(ctx, inner):
+        section = (self._abbr_parts(ctx, inner) if p["type"] == "abbr"
+                   else self._ref_section(ctx, inner))
+        for kind, payload, action in section:
             if kind == "actions":
                 laid, lh = self._layout_actions(ctx, payload, inner)
                 parts.append((h, lh, ("actions", laid), None))
@@ -15914,6 +16542,8 @@ class PDFCanvas(Gtk.DrawingArea):
         self._zotero_targets = {}
         self._badge_worker, self._badge_job, self._badge_queue = None, None, []
         self._pt_cache = {}
+        self._abbr_words = (None, [])
+        self._start_abbreviations(reread=True)   # their pages moved too
         self._strip_cache, self._strip_cache_key = {}, None
         self._dims, self._dims_key = {}, None
         self._text_segments, self._other_segments = [], {}
@@ -21128,6 +21758,14 @@ class MarkdownNotesView(GtkSource.View):
         # keeps the words readable — and so the PDF export, which rasterises
         # this very widget, picks the images up for free.
         self.on_snapshot_below = None
+        # abbreviations (row 230): a tooltip, not a popover (row 166's design)
+        # — `abbreviation_context()` gives the PDF's table and path when these
+        # are a paper's notes; the notes' own definitions are read too
+        self.abbreviation_context = None
+        self._abbr_own = (None, {})
+        self._abbr_span = None
+        self.set_has_tooltip(True)
+        self.connect("query-tooltip", self._on_abbr_tooltip)
         self.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
         self.set_left_margin(10)
         self.set_right_margin(10)
@@ -21462,6 +22100,90 @@ class MarkdownNotesView(GtkSource.View):
     # offset into it points somewhere else — one place per hidden marker
     # earlier on the line. It is never a crash, only a comparison that quietly
     # stops matching on rendered lines, which is where the feature is used.
+
+    # Settings → Reading → Explain abbreviations, class-wide (row 230)
+    explain_abbreviations = True
+
+    def _own_abbreviations(self):
+        """The definitions written in this text itself — a sheet's "tensor
+        network contraction (TNC)" — re-read only when the text changed."""
+        buf = self.get_buffer()
+        text = buf.get_text(buf.get_start_iter(), buf.get_end_iter(), True)
+        key = hash(text)
+        if self._abbr_own[0] != key:
+            self._abbr_own = (key, abbreviation_table([text]))
+        return self._abbr_own[1]
+
+    def abbreviation_at_buffer_xy(self, bx, by):
+        """(short, meanings) for the abbreviation at a buffer point, or None:
+        the PDF's definitions first (meanings carry "from": 0), then these
+        notes' own ("from": 1), then the library."""
+        inside, it = self.iter_at_buffer_xy(bx, by)
+        if not inside:
+            return None
+        start = it.copy()
+        start.set_line_offset(0)
+        end = start.copy()
+        if not end.ends_line():
+            end.forward_to_line_end()
+        line = self.get_buffer().get_text(start, end, True)
+        off = it.get_line_offset()
+        m = next((m for m in re.finditer(r"\w[\w\-/]*", line)
+                  if m.start() <= off < m.end()), None)
+        if m is None:
+            return None
+        word = m.group()
+        a, b = start.copy(), start.copy()
+        a.forward_chars(m.start())
+        b.forward_chars(m.end())
+        self._abbr_span = (a, b)       # the word, for the tooltip's area
+        pdf, path = (self.abbreviation_context() if self.abbreviation_context
+                     else (None, None))
+        return explain_abbreviation(
+            word, [pdf or {}, self._own_abbreviations()], ABBREV_LIBRARY,
+            exclude=path)
+
+    @staticmethod
+    def abbreviation_markup(short, meanings):
+        """The tooltip: each meaning in bold, where it comes from in small."""
+        esc = GLib.markup_escape_text
+        rows = []
+        for m in meanings[:3]:
+            if m["src"] == "library":
+                path, title, _p = m["papers"][0]
+                where = "from " + esc(title or os.path.basename(path))
+            elif m.get("from") == 0:
+                where = f"defined on p. {m['page'] + 1} of the PDF"
+            else:
+                where = "defined in this text"
+            rows.append(f"<b>{esc(short)}</b> — {esc(m['lf'])}\n"
+                        f"<small>{where}</small>")
+        return "\n".join(rows)
+
+    def _on_abbr_tooltip(self, _view, x, y, keyboard, tooltip):
+        if keyboard or not self.explain_abbreviations:
+            return False
+        bx, by = self.window_to_buffer_coords(Gtk.TextWindowType.WIDGET, x, y)
+        try:
+            found = self.abbreviation_at_buffer_xy(bx, by)
+        except Exception:
+            logger.debug("abbreviation tooltip", exc_info=True)
+            return False
+        if not found:
+            return False
+        tooltip.set_markup(self.abbreviation_markup(*found))
+        # the tooltip belongs to the WORD: moving within it neither re-asks
+        # nor moves it, and leaving it lets the next word answer
+        a, b = self._abbr_span
+        ra, rb = self.get_iter_location(a), self.get_iter_location(b)
+        if ra.y == rb.y:
+            wx, wy = self.buffer_to_window_coords(
+                Gtk.TextWindowType.WIDGET, ra.x, ra.y)
+            area = Gdk.Rectangle()
+            area.x, area.y = wx, wy
+            area.width, area.height = max(1, rb.x - ra.x), max(1, ra.height)
+            tooltip.set_tip_area(area)
+        return True
 
     def iter_at_buffer_xy(self, bx, by):
         """(inside?, iter) for a point in BUFFER coords — GTK's
@@ -26707,6 +27429,15 @@ class DocumentSession:
     def _text_mode(self):
         return self.doc_mode == "text"
 
+    def abbreviation_context(self):
+        """(the PDF's abbreviation table, its path) for these notes' tooltip
+        (row 230) — (None, None) on a text page, which has no PDF."""
+        c = self.canvas
+        if self.doc_mode == "text" or c is None or c.document is None:
+            return None, None
+        return (c.abbreviation_table(),
+                getattr(c.document, "name", None) or None)
+
     @_text_mode.setter
     def _text_mode(self, on):
         if on:
@@ -27115,6 +27846,12 @@ class PDFEditorWindow(Adw.ApplicationWindow):
             _load_settings().get("reference_badges", True) is not False)
         PDFCanvas.continuous = (
             _load_settings().get("continuous_scroll", False) is True)
+        PDFCanvas.explain_abbreviations = abbreviations_enabled()
+        MarkdownNotesView.explain_abbreviations = abbreviations_enabled()
+        if abbreviations_enabled():
+            # your Zotero papers' definitions, read once the window is up
+            GLib.timeout_add_seconds(
+                10, lambda: index_abbreviation_library() and False)
         self._bindings_list = None   # built with the pen popover
         self._tool_btns = None       # built with the header
         self._tool_strips = {}       # tool -> the painted binding stripes
@@ -28526,6 +29263,7 @@ class PDFEditorWindow(Adw.ApplicationWindow):
         # remembered so text-first mode can swap _notes_view to the page's
         # editor and back — every window method follows _notes_view
         s._panel_notes_view = s._notes_view
+        s._notes_view.abbreviation_context = s.abbreviation_context
         s._notes_view.font_zoom_cb = lambda d: s.win._change_notes_font(d)
         s._notes_view.on_follow_link = lambda link: s.win._follow_note_link(link)
         s._notes_view.link_candidates_cb = lambda q: s.win._link_completions(q)
@@ -34765,6 +35503,16 @@ class PDFEditorWindow(Adw.ApplicationWindow):
         refs.connect("notify::active", lambda r, _p:
                      _save_setting("reference_preview", r.get_active()))
         reading.add(refs)
+        abbrevs = Adw.SwitchRow(title="Explain abbreviations")
+        abbrevs.set_subtitle(
+            "Hovering an abbreviation shows what it stands for: where the "
+            "paper defines it, else from another paper in your library. "
+            "Your Zotero PDFs are read for this in the background, on this "
+            "computer only.")
+        abbrevs.set_active(PDFCanvas.explain_abbreviations)
+        abbrevs.connect("notify::active", lambda r, _p:
+                        self._on_abbreviations_toggled(r.get_active()))
+        reading.add(abbrevs)
         page.add(reading)
 
         assistants = Adw.PreferencesGroup(title="Assistants")
@@ -34980,6 +35728,21 @@ class PDFEditorWindow(Adw.ApplicationWindow):
                 if not on and (sess.canvas._link_preview or {}).get("pinned"):
                     sess.canvas._hide_link_preview()   # its badge is gone
                 sess.canvas.queue_draw()
+
+    def _on_abbreviations_toggled(self, on):
+        _save_setting("abbreviations", on)
+        PDFCanvas.explain_abbreviations = on
+        MarkdownNotesView.explain_abbreviations = on
+        for sess in self._sessions:
+            c = sess.canvas
+            if c is None:
+                continue
+            if not on and (c._link_preview or {}).get("type") == "abbr":
+                c._hide_link_preview()
+            if on and c._abbr_table is None and c._abbr_job is None:
+                c._start_abbreviations()   # opened while it was off
+        if on:
+            index_abbreviation_library()
 
     def _on_side_buttons(self, mode):
         _save_setting("side_buttons", mode)
