@@ -1,4 +1,88 @@
-## [0.7.0] - 2026-10-26 — Off the Desk
+## [0.8.0] - 2026-12-09 — Heavy Research: Papers, Agents, Forms
+
+### 🚀 Features
+
+- *(input)* A Settings dialog, with a switch to disable the thumb button
+- *(callouts)* Text boxes become callouts; grab marks with left whatever the tool
+- *(nav)* Back / forward through where you were; side buttons choose pages or history
+- *(select)* PDF text selection that feels like a browser's
+- *(links)* Previews, backlinks and paper lookup for links; menu tool; F12 capture
+- *(links)* Clicking a link preview goes to its target
+- *(links)* Zotero — a cited paper in your library opens from the citation
+- *(links)* Touchpad flick coasts; icons/cards sized with the page; Zotero Z
+- *(links)* An "i" beside each cited entry not in Zotero opens its card
+- *(links)* A Settings switch for the reference badges
+- *(links)* Add to Zotero from a paper's card
+- *(links)* A library paper's Zotero notes show on its card
+- *(links)* A leaner paper card; Show in Zotero opens it in its collection
+- *(pages)* Continuous scroll — the pages as one strip (Settings switch)
+- *(pages)* Mark text and draw across pages in the continuous strip
+- *(notes)* In the continuous strip, each page's notes sit beside its page
+- *(notes)* Other pages' notes show headings and task boxes as the editor does
+- *(pages)* The strip's other pages show their anchors, callouts and search hits
+- *(pages)* Erase and marquee-select across the strip's pages
+- *(mcp)* sidemark --mcp serves the running app to AI assistants
+- *(mcp)* Assistants draw on the page in your ink
+- *(mcp)* An assistant can work through a document, one call per page
+- *(mcp)* get_selection — what "this passage" means
+- *(assistant)* Ask Claude about a selected passage
+- *(assistant)* Ask Claude may look things up, read the library, open papers
+- *(assistant)* The Ask panel keeps the whole conversation, with links
+- *(nav)* A jump glows where it landed, and Alt+Left where it left
+- *(forms)* Fill in PDF forms with the text cursor, like a browser
+- *(pages)* Choose the page size; a clean launch, Ctrl+Shift+T restores the last window
+- *(perf)* perf: lines in the session log measure real reading
+- *(open)* Ctrl+Alt+O opens the file whose path is on the clipboard
+- *(palette)* Ctrl+Space command palette
+- *(web)* The tour's tool step teaches the finger on touch-only devices
+- *(mcp)* get_outline, one rect per occurrence, and occurrence for highlights and callouts
+- *(reading)* Hover an abbreviation to see what it stands for
+- *(web)* Continuous scroll — the pages as one strip, as on the desktop
+
+### 🐛 Bug Fixes
+
+- *(input)* Side buttons back to 8 = next; a switch swaps them
+- *(input)* A touchpad coast glides in 2-D; the Zotero Z is outlined
+- *(links)* A click that closes a card does nothing else
+- *(links)* A long citation is shortened, and its paper is still found
+- *(links)* Zotero is re-read when it changes, including its write-ahead log
+- Tools survive a restart; Z opens the card; badges beside their column
+- *(links)* An anchor in the gap between entries belongs to the one below
+- *(links)* A narrow target's card is wide enough for its footer
+- *(notes)* Other pages' notes use the editor's own font, colour and margins
+- *(links)* A citation preview no longer stops at a line starting with a year
+- *(links)* A link card is set at the paper's own text size
+- *(assistant)* Ask Claude can annotate the document it is asked about
+- *(nav)* The landing glow is the wash alone, no margin bar
+- *(links)* Citations follow their entries when pages are added or moved
+- *(forms)* No blink on entering a field, and type in the drawn face
+- *(forms)* A filled field keeps the form's own text placement
+- *(forms)* A filled field keeps its own text placement, not the form's median
+- *(render)* Zero-size text no longer paints as giant glyphs
+- *(notes)* No segfault on redo after a text replacement; a crashed window comes back with Ctrl+Shift+T
+- *(perf)* A render trace never fails the render it measures
+- *(mcp)* A hand-style drawing no longer fails as a complex number
+
+### 📚 Documentation
+
+- *(web)* The tour no longer mentions the old "current tool" model
+- The tour and README say every input holds its own tool, the finger included
+
+### ⚡ Performance
+
+- *(links)* No freeze entering a reference page — badges prepared ahead, in steps
+- *(ocr)* A PDF with fonts skips the scan check's text extraction
+- *(render)* The zero-size-text check no longer costs 0.65 s on a huge page
+- *(render)* Smooth zoom on heavy pages — kept display list, capped base, idle tiles
+
+### 🎨 Styling
+
+- *(links)* The Zotero Z matches the backlink icon — 1 px border, lit on hover
+
+### 🧪 Testing
+
+- The crash-record and zero-size-text tests pass on CI
+## [0.7.0] - 2026-10-26
 
 ### 🚀 Features
 
@@ -126,12 +210,9 @@
 
 ### ⚙️ Miscellaneous Tasks
 
-- *(aur)* Bump pkgver to 0.6.0.r0.gd4f9685
-- *(aur)* Bump sidemark (fixed release) to 0.6.0
 - Name the crashing test, and take llvmpipe's GL stack out of the run
 - A block scalar, so the timeout flags reach pytest
 - Interrupt a stall with SIGALRM, so the run still reports
-- Ignore web/dist without clobbering the rest
 - The suite runs again, because CI says its Weston is its own
 
 ### ◀️ Revert
@@ -251,9 +332,6 @@
 
 ### ⚙️ Miscellaneous Tasks
 
-- *(aur)* Bump pkgver to 0.5.0.r0.g8e2ed12
-- *(aur)* Bump sidemark (fixed release) to 0.5.0
-- *(aur)* Regenerate .SRCINFO for the 0.5.0 bump
 - Run the suite through pytest, or its isolation never applies
 ## [0.5.0] - 2026-07-17
 
@@ -307,14 +385,6 @@
 - *(notes)* Close #113 — audit text-mode shortcuts + document the model
 - *(claude)* Park the deck branch — no longer a design concern
 - Close out the July input/parity pass; queue image paste and the flake
-
-### ⚙️ Miscellaneous Tasks
-
-- *(aur)* Bump pkgver to 0.4.0.r0.g4398e33
-- *(aur)* Track .SRCINFO for the fixed-release package
-- *(aur)* Bump pkgver to 0.4.0.r3.g9fa45aa
-- *(ideas)* Sync issue numbers for #89-95
-- *(ideas)* Backfill issue/hash metadata for this session's rows
 ## [0.4.0] - 2026-07-03
 
 ### 🚀 Features
@@ -343,11 +413,6 @@
 ### 🧪 Testing
 
 - *(thumbnails)* Make empty-sidebar-click test deterministic
-
-### ⚙️ Miscellaneous Tasks
-
-- *(aur)* Bump pkgver to 0.3.0.r0.ge90f98e
-- *(ideas)* Sync issue numbers for #61, #69, #77-87
 ## [0.3.0] - 2026-06-22
 
 ### 🚀 Features
@@ -380,11 +445,6 @@
 ### 🧪 Testing
 
 - Add headless Weston wrapper to run the suite without spawning windows
-
-### ⚙️ Miscellaneous Tasks
-
-- *(aur)* Bump pkgver to 0.2.2.r0.ge73476b
-- Ignore notes/ scratch dir and sync ideas.csv issue metadata
 ## [0.2.2] - 2026-06-18
 
 ### 🚀 Features
@@ -402,11 +462,6 @@
 ### 🐛 Bug Fixes
 
 - *(ui)* Don't error on cancelled Open dialog or Ctrl+C
-
-### ⚙️ Miscellaneous Tasks
-
-- *(aur)* Bump pkgver to 0.2.1.r0.g62eefc7
-- *(changelog)* Drop ideas.csv bookkeeping from the changelog
 ## [0.2.1] - 2026-06-16
 
 ### 🚀 Features
@@ -424,11 +479,6 @@
 ### 📚 Documentation
 
 - Regenerate changelog and refresh ideas hashes
-
-### ⚙️ Miscellaneous Tasks
-
-- *(aur)* Bump pkgver to r173.a920636
-- *(aur)* Anchor pkgver to the latest release tag
 ## [0.2.0] - 2026-06-15
 
 ### 🚀 Features
